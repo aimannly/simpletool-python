@@ -1,14 +1,14 @@
 """
-M0 Core Stabilization regression test suite.
+M0 Core Stabilization & M0.1 Verification regression test suite.
 
 Covers sync/async execution, input/output validation, exception propagation,
 JSON Schema compatibility, content types, resource lifecycle, cancellation,
-pickle serialization, environment variable safety, and public API compatibility.
+timeout behavior, pickle serialization, environment variable safety, and
+public API compatibility.
 """
 import asyncio
-import os
 import pickle
-from typing import Any, Dict, List, Optional, Sequence, Union
+from typing import List, Optional, Sequence
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError as PydanticValidationError
@@ -17,16 +17,12 @@ import simpletool
 from simpletool import (
     AsyncSimpleTool,
     BoolContent,
-    Content,
     ErrorContent,
-    FileContent,
-    ImageContent,
-    ResourceContent,
     SimpleInputModel,
     SimpleTool,
     TextContent,
 )
-from simpletool.errors import SimpleToolError, ValidationError
+from simpletool.errors import ValidationError
 from simpletool.schema import NoTitleDescriptionJsonSchema
 
 
@@ -111,6 +107,27 @@ class CancellableAsyncTool(AsyncSimpleTool):
     async def run(self, arguments: EchoInput) -> Sequence[TextContent]:
         await asyncio.sleep(5)
         return [TextContent(text=arguments.message)]
+
+
+class TimedAsyncTool(AsyncSimpleTool):
+    name = "timed_async_tool"
+    description = "Async tool that sleeps briefly for timeout testing"
+    input_model = EchoInput
+
+    async def run(self, arguments: EchoInput) -> Sequence[TextContent]:
+        await asyncio.sleep(0.1)
+        return [TextContent(text=arguments.message)]
+
+
+class FutureAsyncTool(AsyncSimpleTool):
+    name = "future_async_tool"
+    description = "Async tool returning a non-coroutine Future awaitable"
+    input_model = EchoInput
+
+    def run(self, arguments: EchoInput) -> Sequence[TextContent]:
+        fut = asyncio.get_running_loop().create_future()
+        fut.set_result([TextContent(text=f"fut:{arguments.message}")])
+        return fut  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -295,14 +312,14 @@ def test_pydantic_v2_schema_generator_and_descriptions():
             assert "title" not in def_schema
             assert "description" not in def_schema
 
-    # tool.to_json() uses NoTitleDescriptionJsonSchema without crashing
-    tool = PicklableSyncTool()
-    tool_stripped = tool.to_json(InheritedInput, schema="no_title_description")
-    assert "title" not in tool_stripped
-    assert "description" not in tool_stripped["properties"]["message"]
+    # tool.to_json() uses NoTitleDescriptionJsonSchema without crashing (sync & async)
+    for tool in (PicklableSyncTool(), PicklableAsyncTool()):
+        tool_stripped = tool.to_json(InheritedInput, schema="no_title_description")
+        assert "title" not in tool_stripped
+        assert "description" not in tool_stripped["properties"]["message"]
 
-    tool_full = tool.to_json(InheritedInput, schema="full")
-    assert tool_full["properties"]["message"]["description"] == "The message to echo"
+        tool_full = tool.to_json(InheritedInput, schema="full")
+        assert tool_full["properties"]["message"]["description"] == "The message to echo"
 
 
 def test_non_mapping_input_produces_pydantic_validation_error():
@@ -351,7 +368,7 @@ def test_unparameterized_return_annotation_handled_gracefully():
 
 
 # ---------------------------------------------------------------------------
-# 3. Resource Lifecycle, Context Managers & Cancellation
+# 3. Resource Lifecycle, Context Managers, Timeout & Cancellation
 # ---------------------------------------------------------------------------
 
 class _PlainCloseable:
@@ -395,6 +412,17 @@ class _AsyncCloseable:
     async def __aclose__(self):
         self.closed += 1
         self.log.append(f"aclose:{self.label}")
+
+
+class _AsyncPublicAclose:
+    def __init__(self, log: List[str], label: str):
+        self.log = log
+        self.label = label
+        self.closed = 0
+
+    async def aclose(self):
+        self.closed += 1
+        self.log.append(f"public_aclose:{self.label}")
 
 
 class _AsyncCMWithAclose:
@@ -484,6 +512,83 @@ async def test_async_resource_lifecycle_single_lifo_close_and_metadata_preserved
 
 
 @pytest.mark.asyncio
+async def test_async_timeout_and_disabled_timeout():
+    # Timeout exceeded returns 408 ErrorContent
+    t_short = TimedAsyncTool(timeout=0.02)
+    res_to = await t_short({"message": "slow"})
+    assert len(res_to) == 1
+    assert isinstance(res_to[0], ErrorContent)
+    assert res_to[0].code == 408
+    assert "timed out" in res_to[0].error
+
+    # timeout=0 disables timeout enforcement
+    t_unlimited = TimedAsyncTool(timeout=0)
+    res_ok = await t_unlimited({"message": "done"})
+    assert len(res_ok) == 1
+    assert isinstance(res_ok[0], TextContent)
+    assert res_ok[0].text == "done"
+
+
+@pytest.mark.asyncio
+async def test_async_non_coroutine_future_awaitable():
+    tool = FutureAsyncTool()
+    res = await tool({"message": "ok"})
+    assert len(res) == 1
+    assert isinstance(res[0], TextContent)
+    assert res[0].text == "fut:ok"
+
+
+@pytest.mark.asyncio
+async def test_async_manual_close_then_aexit_does_not_double_close():
+    log: List[str] = []
+    r1 = _AsyncPublicAclose(log, "pub")
+    tool = PicklableAsyncTool()
+
+    async with tool:
+        await tool._register_resource(r1)
+        await tool._close_all_resources()
+        assert r1.closed == 1
+
+    assert r1.closed == 1
+    assert log == ["public_aclose:pub"]
+
+
+@pytest.mark.asyncio
+async def test_async_cleanup_exception_closes_remaining_and_preserves_primary_error():
+    log: List[str] = []
+
+    class FailingCM:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            log.append("fail_aexit")
+            raise RuntimeError("cleanup failure")
+
+    # 1) When no primary error occurred, cleanup error propagates after closing other resources
+    tool1 = PicklableAsyncTool()
+    good1 = _AsyncCMWithAclose(log, "good1")
+    with pytest.raises(RuntimeError, match="cleanup failure"):
+        async with tool1:
+            await tool1._register_resource(good1)
+            await tool1._register_resource(FailingCM())
+    assert good1.closed == 1
+    assert log == ["fail_aexit", "aexit:good1"]
+
+    # 2) When a primary error occurred, cleanup error does not mask the primary exception
+    log.clear()
+    tool2 = PicklableAsyncTool()
+    good2 = _AsyncCMWithAclose(log, "good2")
+    with pytest.raises(ValueError, match="primary failure"):
+        async with tool2:
+            await tool2._register_resource(good2)
+            await tool2._register_resource(FailingCM())
+            raise ValueError("primary failure")
+    assert good2.closed == 1
+    assert log == ["fail_aexit", "aexit:good2"]
+
+
+@pytest.mark.asyncio
 async def test_async_cancellation_propagates_and_cleans_resources():
     log: List[str] = []
     r1 = _AsyncCMWithAclose(log, "cancel_res")
@@ -508,6 +613,41 @@ async def test_async_cancellation_propagates_and_cleans_resources():
 
 
 @pytest.mark.asyncio
+async def test_async_cancellation_during_cleanup_resets_state():
+    cleanup_started = asyncio.Event()
+    cleanup_cancelled = False
+
+    class SlowCleanupCM:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            nonlocal cleanup_cancelled
+            cleanup_started.set()
+            try:
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                cleanup_cancelled = True
+                raise
+
+    tool = PicklableAsyncTool()
+
+    async def runner():
+        async with tool:
+            await tool._register_resource(SlowCleanupCM())
+
+    task = asyncio.create_task(runner())
+    await cleanup_started.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert cleanup_cancelled is True
+    assert tool._resources == []
+
+
+@pytest.mark.asyncio
 async def test_async_context_manager_exception_propagates_with_cleanup():
     log: List[str] = []
     r1 = _AsyncCloseable(log, "err_res")
@@ -519,6 +659,20 @@ async def test_async_context_manager_exception_propagates_with_cleanup():
             raise ValueError("inner failure")
 
     assert r1.closed == 1
+
+
+@pytest.mark.asyncio
+async def test_async_weakref_callback_cleanup():
+    tool = PicklableAsyncTool()
+
+    def temp_cb():
+        return None
+
+    tool.add_callback(temp_cb)
+    assert len(tool._callbacks) == 1
+    del temp_cb
+    tool._clean_callbacks()
+    assert tool._callbacks == []
 
 
 # ---------------------------------------------------------------------------
@@ -549,16 +703,17 @@ def test_pickle_roundtrip_sync_and_async_without_mutating_module():
 
 
 # ---------------------------------------------------------------------------
-# 5. Environment Variable Safety
+# 5. Environment Variable Safety (Sync & Async)
 # ---------------------------------------------------------------------------
 
-def test_get_env_filtering_and_safety(monkeypatch):
+@pytest.mark.parametrize("tool_cls", [PicklableSyncTool, PicklableAsyncTool])
+def test_get_env_filtering_and_safety(monkeypatch, tool_cls):
     # Use synthetic test-only keys; never print real process environment values
     monkeypatch.setenv("SIMPLETOOL_TEST_PREFIX_A", "val_a")
     monkeypatch.setenv("SIMPLETOOL_TEST_API_KEY", "k1, k2")
     monkeypatch.setenv("UNRELATED_SECRET_SHOULD_NOT_LEAK", "do_not_expose")
 
-    tool = PicklableSyncTool()
+    tool = tool_cls()
 
     # 1) Explicit prefix filter only returns matching keys
     prefixed = tool.get_env({}, prefix="SIMPLETOOL_TEST_")
