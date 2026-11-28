@@ -1,8 +1,9 @@
 """ Type definitions for the simpletool package."""
+import base64
+import warnings
 from typing import Literal, Any, Optional, Union
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.networks import AnyUrl
-import base64
 
 __all__ = [
     'Content',
@@ -146,7 +147,7 @@ class ErrorContent(Content):
 
 
 class BoolContent(Content):
-    type: Literal["blob"] = "blob"  # type: ignore
+    type: Literal["bool", "blob"] = "bool"  # type: ignore
     bool: bool
     description: Optional[str] | None = None
 
@@ -156,4 +157,10 @@ class BoolContent(Content):
         # If a boolean is passed directly, convert it to a dict with 'bool' key
         if isinstance(data, bool):
             return {"bool": data}
+        if isinstance(data, dict) and data.get("type") == "blob":
+            warnings.warn(
+                "BoolContent(type='blob') is deprecated; use type='bool' instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         return data
