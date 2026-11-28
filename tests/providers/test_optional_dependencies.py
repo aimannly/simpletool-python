@@ -1,7 +1,6 @@
 """
 Tests for optional provider SDK dependencies and full mocked sync/async round-trips.
 """
-import builtins
 from types import SimpleNamespace
 from typing import Sequence
 
@@ -22,6 +21,7 @@ from simpletool.providers import (
     ChatRequest,
     ProviderDependencyError,
     ToolCallDispatcher,
+    base as provider_base,
 )
 from simpletool.providers.anthropic import AnthropicProvider
 from simpletool.providers.gemini import GeminiProvider
@@ -39,14 +39,14 @@ from simpletool.providers.openai import OpenAIProvider
     ],
 )
 def test_missing_optional_sdk_raises_provider_dependency_error(monkeypatch, provider_cls, blocked_mod, expected_extra):
-    real_import = builtins.__import__
+    real_import_module = provider_base.importlib.import_module
 
-    def fake_import(name, *args, **kwargs):
+    def fake_import_module(name, package=None):
         if name == blocked_mod or name.startswith(blocked_mod + "."):
-            raise ImportError(f"Simulated missing package: {name}")
-        return real_import(name, *args, **kwargs)
+            raise ModuleNotFoundError(f"Simulated missing package: {name}")
+        return real_import_module(name, package)
 
-    monkeypatch.setattr(builtins, "__import__", fake_import)
+    monkeypatch.setattr(provider_base.importlib, "import_module", fake_import_module)
 
     # Constructing the provider does not fail at init (lazy client creation)
     provider = provider_cls()
