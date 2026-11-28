@@ -1,21 +1,37 @@
 # SimpleTool Python
 
-SimpleTool is a lightweight, provider-independent Python framework for defining, registering, executing, and managing type-safe synchronous and asynchronous tools with Pydantic v2 input/output validation, JSON Schema generation, execution context propagation, and deterministic resource lifecycle management.
+SimpleTool is a lightweight, provider-independent Python framework for defining, registering, executing, and integrating type-safe synchronous and asynchronous tools across AI providers (OpenAI, Anthropic, Google Gemini, and Ollama) with Pydantic v2 input/output validation, JSON Schema generation, execution context propagation, and deterministic resource lifecycle management.
 
 ## Requirements
 
 - **Python:** 3.10, 3.11, 3.12, or 3.13 (`python_requires >= 3.10`)
-- **Runtime dependencies:**
+- **Base runtime dependencies:**
   - `pydantic >= 2.10.4`
   - `psutil >= 5.9.0`
   - `typing-extensions`
+- **Optional provider SDK extras** (none are required for base installation):
+  - `openai`: `openai >= 1.66.0`
+  - `anthropic`: `anthropic >= 0.40.0`
+  - `gemini`: `google-genai >= 1.0.0` *(note: `google-genai` 3.x requires Python 3.11+; 1.x/2.x supports Python 3.10)*
+  - `ollama`: `ollama >= 0.4.0`
+  - `all-providers`: installs all four provider SDKs
 
 ## Installation
 
-Install from source (or wheel):
+Install the base package (no provider SDKs installed):
 
 ```bash
 pip install .
+```
+
+Install with one or more optional provider extras:
+
+```bash
+pip install ".[openai]"
+pip install ".[anthropic]"
+pip install ".[gemini]"
+pip install ".[ollama]"
+pip install ".[all-providers]"
 ```
 
 For development and running tests:
@@ -29,7 +45,7 @@ pip install -e . -r requirements-dev.txt
 - **Tool Base Classes:**
   - `SimpleTool` (`from simpletool import SimpleTool`) for synchronous tools.
   - `AsyncSimpleTool` (`from simpletool import AsyncSimpleTool`, or `from simpletool.asyncio import SimpleTool`) for asynchronous tools with configurable timeouts (`timeout` keyword argument, default `60` seconds).
-- **Input Models:** Subclass `SimpleInputModel` (`from simpletool.models import SimpleInputModel` or `from simpletool import SimpleInputModel`) using Pydantic v2 fields and `Field(description=...)`.
+- **Input Models:** Subclass `SimpleInputModel` (`from simpletool import SimpleInputModel`) using Pydantic v2 fields and `Field(description=...)`.
 - **Content Types (`simpletool.types`):**
   - `TextContent(text=...)` (`type="text"`)
   - `ImageContent(image=<base64>, mime_type=..., description=...)` (`type="image"`)
@@ -42,17 +58,20 @@ pip install -e . -r requirements-dev.txt
   - `ToolExecutor`: Centralized synchronous (`execute`) and asynchronous (`execute_async`) runner that enforces sync/async boundaries and binds `ExecutionContext`.
   - `ExecutionContext` & `get_current_execution_context()`: Immutable per-execution metadata (`execution_id`, `tool_name`, UTC `started_at`, read-only `metadata`, `parent_execution_id`) propagated safely via `contextvars.ContextVar`.
   - `ToolLifecycle` & `LifecycleState`: Explicit deterministic state-machine coordinator (`NEW`, `STARTING`, `ACTIVE`, `STOPPING`, `CLOSED`, `FAILED`) around tool context managers.
+- **AI Provider Adapters (Optional M2 Components — `simpletool.providers`):**
+  - `ChatProvider` unified interface (`generate()` / `agenerate()`).
+  - Normalized models: `ChatRequest`, `ChatMessage`, `ChatResponse`, `ToolCall`, `ToolDefinition`, `TokenUsage`.
+  - `ToolCallDispatcher` & `ToolExecutionResult`: Explicit, allowlist-enforced bridge from model-generated `ToolCall`s to `ToolRegistry` and `ToolExecutor`.
+  - Official SDK adapters: `OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, `OllamaProvider`.
 
-Direct tool invocation (`tool(arguments)` and `await async_tool(arguments)`) continues to work without requiring `ToolRegistry`, `ToolExecutor`, or `ToolLifecycle`.
+Direct tool invocation (`tool(arguments)` and `await async_tool(arguments)`) continues to work without requiring `ToolRegistry`, `ToolExecutor`, `ToolLifecycle`, or any provider adapter.
 
 ## Basic Synchronous Usage
-
-Define an input model and subclass `SimpleTool`, implementing `run()` with a `Sequence[...]` or `List[...]` return type annotation. Invoke the tool instance directly (`tool(arguments)`) to run input validation, execution, and output validation:
 
 ```python
 from typing import Sequence
 from pydantic import Field
-from simpletool import SimpleTool, SimpleInputModel, TextContent
+from simpletool import SimpleInputModel, SimpleTool, TextContent
 
 
 class GreetInput(SimpleInputModel):
@@ -76,20 +95,29 @@ print(result[0].text)  # Hello, World!
 You can also create a tool dynamically without subclassing via `SimpleTool.create(...)`:
 
 ```python
-def greet_fn(arguments: GreetInput) -> Sequence[TextContent]:
+from typing import Sequence
+from pydantic import Field
+from simpletool import SimpleInputModel, SimpleTool, TextContent
+
+
+class DynamicGreetInput(SimpleInputModel):
+    name: str = Field(description="Name of the person to greet")
+
+
+def greet_fn(arguments: DynamicGreetInput) -> Sequence[TextContent]:
     return [TextContent(text=f"Hello, {arguments.name}!")]
 
-tool = SimpleTool.create(
-    name="greeting_tool",
+
+dynamic_tool = SimpleTool.create(
+    name="dynamic_greeting_tool",
     description="Returns a greeting for the given name",
-    input_model=GreetInput,
+    input_model=DynamicGreetInput,
     run_fn=greet_fn,
 )
+print(dynamic_tool({"name": "World"})[0].text)
 ```
 
 ## Basic Asynchronous Usage
-
-Use `AsyncSimpleTool` (re-exported from `simpletool` and defined as `SimpleTool` in `simpletool.asyncio`):
 
 ```python
 import asyncio
@@ -112,7 +140,7 @@ class AsyncGreetTool(AsyncSimpleTool):
         return [TextContent(text=f"Hello, {arguments.name}!")]
 
 
-async def main():
+async def main() -> None:
     async with AsyncGreetTool(timeout=10.0) as tool:
         result = await tool({"name": "World"})
         print(result[0].text)
@@ -121,24 +149,7 @@ async def main():
 asyncio.run(main())
 ```
 
-## Core Architecture Integration (Registry, Executor, Context, Lifecycle)
-
-### Import Paths
-
-```python
-from simpletool import (
-    SimpleTool,
-    AsyncSimpleTool,
-    ToolRegistry,
-    ToolExecutor,
-    ExecutionContext,
-    ToolLifecycle,
-    LifecycleState,
-    get_current_execution_context,
-)
-```
-
-Direct submodule imports are also supported (`simpletool.registry`, `simpletool.executor`, `simpletool.context`, `simpletool.lifecycle`, `simpletool.errors`).
+## Core Architecture Integration (M1)
 
 ### Synchronous Integration Example
 
@@ -171,12 +182,12 @@ class EchoTool(SimpleTool):
         return [TextContent(text=f"[{exec_id}] {arguments.message}")]
 
 
-tool = EchoTool()
+echo_tool = EchoTool()
 registry = ToolRegistry()
-registry.register(tool)
+registry.register(echo_tool)
 executor = ToolExecutor(registry)
 
-lifecycle = ToolLifecycle(tool)
+lifecycle = ToolLifecycle(echo_tool)
 with lifecycle:
     result = executor.execute(
         "echo_tool",
@@ -221,13 +232,13 @@ class AsyncEchoTool(AsyncSimpleTool):
         return [TextContent(text=f"[{exec_id}] {arguments.message}")]
 
 
-async def main():
-    tool = AsyncEchoTool(timeout=10.0)
+async def main() -> None:
+    async_echo_tool = AsyncEchoTool(timeout=10.0)
     registry = ToolRegistry()
-    registry.register(tool)
+    registry.register(async_echo_tool)
     executor = ToolExecutor(registry)
 
-    lifecycle = ToolLifecycle(tool)
+    lifecycle = ToolLifecycle(async_echo_tool)
     async with lifecycle:
         result = await executor.execute_async(
             "async_echo_tool",
@@ -242,7 +253,7 @@ async def main():
 asyncio.run(main())
 ```
 
-See [docs/architecture/m1-core-architecture.md](./docs/architecture/m1-core-architecture.md) for the full architecture specification and lifecycle state machine.
+See [docs/architecture/m1-core-architecture.md](./docs/architecture/m1-core-architecture.md) for the full M1 architecture specification and lifecycle state machine.
 
 ## Input and Output Validation
 
@@ -259,11 +270,16 @@ See [docs/architecture/m1-core-architecture.md](./docs/architecture/m1-core-arch
 - To strip both titles and descriptions explicitly, pass `NoTitleDescriptionJsonSchema`:
 
 ```python
+from pydantic import Field
+from simpletool import SimpleInputModel
 from simpletool.schema import NoTitleDescriptionJsonSchema
 
-compact_schema = GreetInput.model_json_schema(schema_generator=NoTitleDescriptionJsonSchema)
-# or via the tool helper:
-compact_schema = tool.to_json(GreetInput, schema="no_title_description")
+
+class SchemaDemoInput(SimpleInputModel):
+    query: str = Field(description="Search query")
+
+
+compact_schema = SchemaDemoInput.model_json_schema(schema_generator=NoTitleDescriptionJsonSchema)
 ```
 
 ## Error Handling and Cancellation
@@ -285,25 +301,202 @@ compact_schema = tool.to_json(GreetInput, schema="no_title_description")
 Use `tool.get_env(...)` with explicit filtering (`prefix`, `allowed_keys`, or `include_os_environ=False`) to avoid exposing unrelated process environment variables:
 
 ```python
-# Recommended: scope to a specific prefix or allowlist
-env = tool.get_env(arguments, prefix="MYAPP_")
-env = tool.get_env(arguments, allowed_keys=["MYAPP_API_KEY"])
+from typing import Sequence
+from pydantic import Field
+from simpletool import SimpleInputModel, SimpleTool, TextContent
 
-# Or isolate completely from os.environ (only read arguments["env"])
-env = tool.get_env(arguments, include_os_environ=False)
+
+class EnvInput(SimpleInputModel):
+    key: str = Field(description="Logical key")
+
+
+class EnvTool(SimpleTool):
+    name = "env_tool"
+    description = "Demonstrates safe environment variable filtering"
+    input_model = EnvInput
+
+    def run(self, arguments: EnvInput) -> Sequence[TextContent]:
+        scoped = self.get_env(arguments, prefix="MYAPP_")
+        isolated = self.get_env({"env": {"LOCAL_FLAG": "1"}}, include_os_environ=False)
+        return [TextContent(text=f"scoped={len(scoped)}, isolated={len(isolated)}")]
 ```
 
 Calling `get_env()` without `prefix`, `allowed_keys`, or an explicit `include_os_environ` flag emits a `DeprecationWarning`.
 
+## AI Provider Adapters (M2)
+
+### Import Paths
+
+```python
+from simpletool.providers import (
+    ChatMessage,
+    ChatProvider,
+    ChatRequest,
+    ChatResponse,
+    ToolCall,
+    ToolCallDispatcher,
+    ToolDefinition,
+)
+from simpletool.providers.openai import OpenAIProvider
+from simpletool.providers.anthropic import AnthropicProvider
+from simpletool.providers.gemini import GeminiProvider
+from simpletool.providers.ollama import OllamaProvider
+```
+
+### Synchronous Provider + Tool Dispatch Example (OpenAI / Anthropic)
+
+Credentials are read from standard official SDK environment variables (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`) or passed explicitly when constructing the provider:
+
+```python
+from typing import Sequence
+from pydantic import Field
+from simpletool import SimpleInputModel, SimpleTool, TextContent, ToolExecutor, ToolRegistry
+from simpletool.providers import ChatMessage, ChatRequest, ToolCallDispatcher
+from simpletool.providers.openai import OpenAIProvider
+# Switch providers without changing application logic:
+# from simpletool.providers.anthropic import AnthropicProvider
+
+
+class WeatherInput(SimpleInputModel):
+    city: str = Field(description="City name")
+
+
+class WeatherTool(SimpleTool):
+    name = "get_weather"
+    description = "Returns a weather summary for a city"
+    input_model = WeatherInput
+
+    def run(self, arguments: WeatherInput) -> Sequence[TextContent]:
+        return [TextContent(text=f"Sunny, 24C in {arguments.city}")]
+
+
+def run_sync_example() -> None:
+    registry = ToolRegistry()
+    registry.register(WeatherTool())
+    executor = ToolExecutor(registry)
+    dispatcher = ToolCallDispatcher(registry=registry, executor=executor)
+    definitions = dispatcher.get_tool_definitions()
+
+    provider = OpenAIProvider()  # uses OPENAI_API_KEY from environment
+    try:
+        messages = [ChatMessage(role="user", content="What is the weather in Jakarta?")]
+        response = provider.generate(
+            ChatRequest(model="gpt-4.1-mini", messages=messages, tools=definitions)
+        )
+        if response.tool_calls:
+            messages.append(
+                ChatMessage(role="assistant", content=response.content, tool_calls=response.tool_calls)
+            )
+            for call in response.tool_calls:
+                exec_result = dispatcher.execute(call, allowed_tools=definitions)
+                messages.append(exec_result.to_message())
+            final_response = provider.generate(
+                ChatRequest(model="gpt-4.1-mini", messages=messages, tools=definitions)
+            )
+            print(final_response.content)
+    finally:
+        provider.close()
+```
+
+### Asynchronous Provider + Tool Dispatch Example (Gemini / Anthropic)
+
+```python
+import asyncio
+from typing import Sequence
+from pydantic import Field
+from simpletool import AsyncSimpleTool, SimpleInputModel, TextContent, ToolExecutor, ToolRegistry
+from simpletool.providers import ChatMessage, ChatRequest, ToolCallDispatcher
+from simpletool.providers.gemini import GeminiProvider
+
+
+class LookupInput(SimpleInputModel):
+    key: str = Field(description="Lookup key")
+
+
+class AsyncLookupTool(AsyncSimpleTool):
+    name = "lookup_value"
+    description = "Asynchronously looks up a value by key"
+    input_model = LookupInput
+
+    async def run(self, arguments: LookupInput) -> Sequence[TextContent]:
+        await asyncio.sleep(0.01)
+        return [TextContent(text=f"value_for_{arguments.key}")]
+
+
+async def main() -> None:
+    registry = ToolRegistry()
+    registry.register(AsyncLookupTool())
+    executor = ToolExecutor(registry)
+    dispatcher = ToolCallDispatcher(registry=registry, executor=executor)
+    definitions = dispatcher.get_tool_definitions()
+
+    provider = GeminiProvider()  # uses GEMINI_API_KEY from environment
+    try:
+        messages = [ChatMessage(role="user", content="Look up key alpha")]
+        response = await provider.agenerate(
+            ChatRequest(model="gemini-2.5-flash", messages=messages, tools=definitions)
+        )
+        if response.tool_calls:
+            messages.append(
+                ChatMessage(role="assistant", content=response.content, tool_calls=response.tool_calls)
+            )
+            results = await dispatcher.execute_many_async(response.tool_calls, allowed_tools=definitions)
+            messages.extend(r.to_message() for r in results)
+            final_response = await provider.agenerate(
+                ChatRequest(model="gemini-2.5-flash", messages=messages, tools=definitions)
+            )
+            print(final_response.content)
+    finally:
+        await provider.aclose()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```
+
+### Local Ollama Usage Example
+
+Start your local Ollama server and ensure your chosen model is already pulled locally (SimpleTool never pulls or downloads models automatically):
+
+```python
+from simpletool.providers import ChatMessage, ChatRequest
+from simpletool.providers.ollama import OllamaProvider
+
+
+def run_ollama_example() -> None:
+    provider = OllamaProvider(host="http://localhost:11434")
+    try:
+        response = provider.generate(
+            ChatRequest(
+                model="llama3.2",
+                messages=[ChatMessage(role="user", content="Hello!")],
+            )
+        )
+        print(response.content)
+    finally:
+        provider.close()
+```
+
+### Security, Optional Dependencies & Provider Limitations
+
+- **Optional SDK errors:** Calling a provider without its optional SDK installed raises `ProviderDependencyError` with the exact `pip install "simpletool[<extra>]"` command.
+- **Explicit tool authorization:** `ToolCallDispatcher` treats model output as untrusted and rejects any tool call not present in both `allowed_tools` and `ToolRegistry`. Tool arguments are parsed strictly via `json.loads` (never `eval`/`exec`).
+- **Error propagation:** `ToolExecutionResult.is_error` is preserved on `ChatMessage(role="tool", is_error=...)` and mapped to `is_error=True` on Anthropic `tool_result` blocks.
+- **Async thread safety:** When `ToolCallDispatcher.execute_async()` receives a synchronous `SimpleTool`, it offloads execution via `asyncio.to_thread()` so the event loop is not blocked.
+- **Provider limitations:** `OllamaProvider` raises `UnsupportedProviderFeatureError` for `tool_choice="required"`. `GeminiProvider` explicitly disables SDK automatic function calling, preserves `function_call.id` / `function_response.id` with `role="tool"`, and requires `tool_name` (or a matching prior assistant `ToolCall`) on `role="tool"` messages.
+
+See [docs/architecture/m2-provider-adapters.md](./docs/architecture/m2-provider-adapters.md) for the complete M2 architecture specification.
+
 ## Current Scope & Limitations
 
-SimpleTool currently implements core tool definitions, validation, schema generation, `ToolRegistry`, `ToolExecutor`, `ExecutionContext`, and `ToolLifecycle`.
+SimpleTool currently implements core tool definitions, validation, JSON Schema generation, `ToolRegistry`, `ToolExecutor`, `ExecutionContext`, `ToolLifecycle`, and four official AI provider adapters (`OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, `OllamaProvider`).
 
 Planned for future milestones (not yet implemented):
-- AI provider adapters (OpenAI, Anthropic, Gemini, Ollama)
+- Streaming responses and multimodal media inputs/outputs
+- Autonomous AI agent loops and multi-agent orchestration
 - MCP client/server integration
 - Dynamic plugin discovery and installation
-- Distributed execution, retries, or orchestration engines
+- Distributed execution, provider routing, and persistent storage
 
 ## Running Tests
 
