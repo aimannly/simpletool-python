@@ -747,10 +747,23 @@ class SimpleTool(ABC):
         return tool_cls()
 
 
+# M1 Core Architecture re-exports (placed after SimpleTool definition to prevent circular imports)
+from simpletool.context import ExecutionContext, get_current_execution_context  # noqa: E402
+from simpletool.registry import ToolRegistry  # noqa: E402
+from simpletool.executor import ToolExecutor  # noqa: E402
+from simpletool.lifecycle import LifecycleState, ToolLifecycle  # noqa: E402
+
+
 __all__ = [
     '__version__',
     'SimpleTool',
     'AsyncSimpleTool',
+    'ToolRegistry',
+    'ToolExecutor',
+    'ExecutionContext',
+    'ToolLifecycle',
+    'LifecycleState',
+    'get_current_execution_context',
     'Content',
     'TextContent',
     'ImageContent',

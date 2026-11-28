@@ -46,3 +46,43 @@ class ValidationError(SimpleToolError):
                 "reason": reason
             }
         )
+
+
+class ToolNotFoundError(SimpleToolError):
+    """
+    Raised when a requested tool name is not found in a ToolRegistry.
+    """
+
+    def __init__(self, tool_name: str):
+        self.tool_name = tool_name
+        super().__init__(
+            f"Tool '{tool_name}' is not registered",
+            code=404,
+            details={"tool_name": tool_name},
+        )
+
+
+class DuplicateToolError(SimpleToolError):
+    """
+    Raised when attempting to register a tool name that already exists without replace=True.
+    """
+
+    def __init__(self, tool_name: str):
+        self.tool_name = tool_name
+        super().__init__(
+            f"Tool '{tool_name}' is already registered",
+            code=409,
+            details={"tool_name": tool_name},
+        )
+
+
+class ToolLifecycleError(SimpleToolError):
+    """
+    Raised when an invalid tool lifecycle state transition or operation is attempted.
+    """
+
+    def __init__(self, message: str, state: str | None = None, details: dict | None = None):
+        merged_details = dict(details) if details else {}
+        if state is not None:
+            merged_details.setdefault("state", state)
+        super().__init__(message, code=409, details=merged_details)

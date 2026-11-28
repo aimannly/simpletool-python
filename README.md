@@ -1,6 +1,6 @@
 # SimpleTool Python
 
-SimpleTool is a lightweight Python framework for defining and running type-safe synchronous and asynchronous tools with Pydantic v2 input/output validation, JSON Schema generation, timeout control, and deterministic resource cleanup.
+SimpleTool is a lightweight, provider-independent Python framework for defining, registering, executing, and managing type-safe synchronous and asynchronous tools with Pydantic v2 input/output validation, JSON Schema generation, execution context propagation, and deterministic resource lifecycle management.
 
 ## Requirements
 
@@ -37,8 +37,15 @@ pip install -e . -r requirements-dev.txt
   - `ResourceContent(uri=..., name=..., description=..., mime_type=...)` (`type="resource"`)
   - `BoolContent(bool=..., description=...)` (`type="bool"`; legacy `type="blob"` is deprecated)
   - `ErrorContent(code=..., error=..., data=...)` (`type="error"`)
+- **Core Architecture (Optional M1 Components):**
+  - `ToolRegistry`: Thread-safe registry for storing and looking up `SimpleTool` and `AsyncSimpleTool` instances by name.
+  - `ToolExecutor`: Centralized synchronous (`execute`) and asynchronous (`execute_async`) runner that enforces sync/async boundaries and binds `ExecutionContext`.
+  - `ExecutionContext` & `get_current_execution_context()`: Immutable per-execution metadata (`execution_id`, `tool_name`, UTC `started_at`, read-only `metadata`, `parent_execution_id`) propagated safely via `contextvars.ContextVar`.
+  - `ToolLifecycle` & `LifecycleState`: Explicit deterministic state-machine coordinator (`NEW`, `STARTING`, `ACTIVE`, `STOPPING`, `CLOSED`, `FAILED`) around tool context managers.
 
-## Synchronous Usage
+Direct tool invocation (`tool(arguments)` and `await async_tool(arguments)`) continues to work without requiring `ToolRegistry`, `ToolExecutor`, or `ToolLifecycle`.
+
+## Basic Synchronous Usage
 
 Define an input model and subclass `SimpleTool`, implementing `run()` with a `Sequence[...]` or `List[...]` return type annotation. Invoke the tool instance directly (`tool(arguments)`) to run input validation, execution, and output validation:
 
@@ -80,7 +87,7 @@ tool = SimpleTool.create(
 )
 ```
 
-## Asynchronous Usage
+## Basic Asynchronous Usage
 
 Use `AsyncSimpleTool` (re-exported from `simpletool` and defined as `SimpleTool` in `simpletool.asyncio`):
 
@@ -114,9 +121,132 @@ async def main():
 asyncio.run(main())
 ```
 
+## Core Architecture Integration (Registry, Executor, Context, Lifecycle)
+
+### Import Paths
+
+```python
+from simpletool import (
+    SimpleTool,
+    AsyncSimpleTool,
+    ToolRegistry,
+    ToolExecutor,
+    ExecutionContext,
+    ToolLifecycle,
+    LifecycleState,
+    get_current_execution_context,
+)
+```
+
+Direct submodule imports are also supported (`simpletool.registry`, `simpletool.executor`, `simpletool.context`, `simpletool.lifecycle`, `simpletool.errors`).
+
+### Synchronous Integration Example
+
+```python
+from typing import Sequence
+from pydantic import Field
+from simpletool import (
+    SimpleInputModel,
+    SimpleTool,
+    TextContent,
+    ToolExecutor,
+    ToolLifecycle,
+    ToolRegistry,
+    get_current_execution_context,
+)
+
+
+class EchoInput(SimpleInputModel):
+    message: str = Field(description="Message to echo")
+
+
+class EchoTool(SimpleTool):
+    name = "echo_tool"
+    description = "Echoes a message with its execution ID"
+    input_model = EchoInput
+
+    def run(self, arguments: EchoInput) -> Sequence[TextContent]:
+        ctx = get_current_execution_context()
+        exec_id = ctx.execution_id if ctx is not None else "none"
+        return [TextContent(text=f"[{exec_id}] {arguments.message}")]
+
+
+tool = EchoTool()
+registry = ToolRegistry()
+registry.register(tool)
+executor = ToolExecutor(registry)
+
+lifecycle = ToolLifecycle(tool)
+with lifecycle:
+    result = executor.execute(
+        "echo_tool",
+        {"message": "Hello"},
+        metadata={"request_id": "req-001"},
+    )
+    print(result[0].text)
+
+print(lifecycle.state)  # LifecycleState.CLOSED
+```
+
+### Asynchronous Integration Example
+
+```python
+import asyncio
+from typing import Sequence
+from pydantic import Field
+from simpletool import (
+    AsyncSimpleTool,
+    SimpleInputModel,
+    TextContent,
+    ToolExecutor,
+    ToolLifecycle,
+    ToolRegistry,
+    get_current_execution_context,
+)
+
+
+class AsyncEchoInput(SimpleInputModel):
+    message: str = Field(description="Message to echo")
+
+
+class AsyncEchoTool(AsyncSimpleTool):
+    name = "async_echo_tool"
+    description = "Asynchronously echoes a message with its execution ID"
+    input_model = AsyncEchoInput
+
+    async def run(self, arguments: AsyncEchoInput) -> Sequence[TextContent]:
+        await asyncio.sleep(0.01)
+        ctx = get_current_execution_context()
+        exec_id = ctx.execution_id if ctx is not None else "none"
+        return [TextContent(text=f"[{exec_id}] {arguments.message}")]
+
+
+async def main():
+    tool = AsyncEchoTool(timeout=10.0)
+    registry = ToolRegistry()
+    registry.register(tool)
+    executor = ToolExecutor(registry)
+
+    lifecycle = ToolLifecycle(tool)
+    async with lifecycle:
+        result = await executor.execute_async(
+            "async_echo_tool",
+            {"message": "Hello Async"},
+            metadata={"request_id": "req-002"},
+        )
+        print(result[0].text)
+
+    print(lifecycle.state)  # LifecycleState.CLOSED
+
+
+asyncio.run(main())
+```
+
+See [docs/architecture/m1-core-architecture.md](./docs/architecture/m1-core-architecture.md) for the full architecture specification and lifecycle state machine.
+
 ## Input and Output Validation
 
-- **Input validation:** Calling `tool(arguments)` validates `arguments` against `input_model` using Pydantic v2 (`model_validate`). Invalid arguments (wrong types, missing required fields, or non-mapping inputs) return `[ErrorContent(code=400, ...)]`.
+- **Input validation:** Calling `tool(arguments)` or `executor.execute(...)` validates `arguments` against `input_model` using Pydantic v2 (`model_validate`). Invalid arguments return `[ErrorContent(code=400, ...)]`.
 - **Output validation:** Every `SimpleTool` and `AsyncSimpleTool` subclass automatically enforces output validation on `run()` (returning a `list` or `tuple` of valid `Content` subclasses).
   - Calling `tool.run(...)` directly raises `simpletool.errors.ValidationError` on invalid output.
   - Calling `tool(...)` (`__call__`) catches output validation errors and returns `[ErrorContent(code=500, ...)]`.
@@ -140,8 +270,11 @@ compact_schema = tool.to_json(GreetInput, schema="no_title_description")
 
 - **Framework exceptions (`simpletool.errors`):**
   - `SimpleToolError(message, code=500, details=None)`
-  - `ValidationError(field, reason)` (subclass of `SimpleToolError`, `code=400`)
-- **Structured `__call__` error responses:**
+  - `ValidationError(field, reason)` (`code=400`)
+  - `ToolNotFoundError(tool_name)` (`code=404`)
+  - `DuplicateToolError(tool_name)` (`code=409`)
+  - `ToolLifecycleError(message, state=None)` (`code=409`)
+- **Structured `__call__` / `ToolExecutor` error responses:**
   - `code=400` (`ErrorContent`): Input validation failure.
   - `code=408` (`ErrorContent`): Async tool execution timeout (`AsyncSimpleTool`).
   - `code=500` (`ErrorContent`): Output validation failure or unhandled runtime exception inside `run()`.
@@ -162,9 +295,15 @@ env = tool.get_env(arguments, include_os_environ=False)
 
 Calling `get_env()` without `prefix`, `allowed_keys`, or an explicit `include_os_environ` flag emits a `DeprecationWarning`.
 
-## Resource Management
+## Current Scope & Limitations
 
-Both `SimpleTool` (`with tool:`) and `AsyncSimpleTool` (`async with tool:`) act as context managers. Registered resources (context managers, `close()`, `aclose()`, or `__aclose__()`) are closed once in LIFO order on exit, while preserving reusable tool metadata (`input_schema`, `output_schema`) for subsequent runs.
+SimpleTool currently implements core tool definitions, validation, schema generation, `ToolRegistry`, `ToolExecutor`, `ExecutionContext`, and `ToolLifecycle`.
+
+Planned for future milestones (not yet implemented):
+- AI provider adapters (OpenAI, Anthropic, Gemini, Ollama)
+- MCP client/server integration
+- Dynamic plugin discovery and installation
+- Distributed execution, retries, or orchestration engines
 
 ## Running Tests
 
