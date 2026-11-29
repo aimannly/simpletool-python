@@ -487,14 +487,124 @@ def run_ollama_example() -> None:
 
 See [docs/architecture/m2-provider-adapters.md](./docs/architecture/m2-provider-adapters.md) for the complete M2 architecture specification.
 
+## MCP Client Integration (M3)
+
+SimpleTool provides optional Model Context Protocol (MCP) client integration in `simpletool.mcp` targeting **MCP Python SDK v2 (`mcp>=2.0.0,<3`)**. External MCP server tools can be discovered across all pagination pages, converted into `AsyncSimpleTool` instances via `convert_mcp_tool()`, registered into `ToolRegistry` via `register_mcp_tools()`, and executed through `ToolExecutor` with `ExecutionContext`.
+
+### Optional Installation
+
+The official `mcp` Python SDK (`mcp>=2.0.0,<3`) is strictly optional and lazily imported. Core SimpleTool and all M1/M2 features continue to work without installing `mcp`:
+
+```bash
+pip install "simpletool[mcp]"
+```
+
+Or from a local checkout:
+
+```bash
+pip install ".[mcp]"
+```
+
+### Protocol Negotiation, Pagination & Execution (Stdio & Streamable HTTP)
+
+`MCPClient` defaults to `protocol_mode="auto"`, delegating protocol negotiation and transport/session lifecycle directly to MCP SDK v2's public `mcp.Client(..., mode="auto")` (modern `2026-07-28` `server/discover` with single `-32022` mutual-modern retry, SDK-native legacy `initialize` fallback for legacy peers, and fail-closed errors on disjoint modern-only peers or transport failures). Pass `protocol_mode="legacy"` to force the pre-2026 handshake (`mcp.Client(..., mode="legacy")`). Caller-injected `session` objects that are already negotiated are borrowed without re-negotiating and are never closed by `MCPClient`. `list_tools()` automatically follows `next_cursor` pagination until all pages are collected.
+
+```python
+from simpletool import ToolExecutor, ToolRegistry
+from simpletool.mcp import (
+    MCPClient,
+    MCPConfigurationError,
+    MCPConnectionError,
+    MCPDependencyError,
+    MCPError,
+    MCPSessionError,
+    MCPToolConversionError,
+    MCPToolError,
+    MCPToolMetadata,
+    MCPToolResult,
+    ProtocolMode,
+    StdioTransportConfig,
+    StreamableHTTPTransportConfig,
+    convert_mcp_tool,
+    register_mcp_tools,
+    resolve_registered_tool_name,
+    unregister_mcp_tools,
+)
+
+
+async def run_stdio_mcp_example() -> None:
+    registry = ToolRegistry()
+    executor = ToolExecutor(registry)
+
+    transport = StdioTransportConfig(
+        command="python",
+        args=["-m", "my_mcp_server"],
+    )
+
+    async with MCPClient("local_fs", transport=transport) as client:
+        registered = await register_mcp_tools(client, registry, namespace_tools=True)
+        if registered:
+            result = await executor.execute_async(
+                registered[0],
+                {},
+                metadata={"trace_id": "mcp-demo-1"},
+            )
+            print(result)
+
+    # Safely removes only framework-generated MCP adapter tools owned by "local_fs"
+    unregister_mcp_tools(registry, server_name="local_fs")
+
+
+async def run_http_mcp_example() -> None:
+    registry = ToolRegistry()
+    executor = ToolExecutor(registry)
+
+    # Internally creates an owned httpx2.AsyncClient with connect/write/pool
+    # timeout=30.0s and streaming read_timeout=300.0s. Redirects are governed by
+    # MCP SDK v2's Streamable HTTP transport (same-origin, method-preserving only).
+    transport = StreamableHTTPTransportConfig(
+        url="https://example.com/mcp",
+        headers={"Authorization": "Bearer YOUR_TOKEN"},
+        timeout=30.0,
+        read_timeout=300.0,
+    )
+
+    async with MCPClient("remote_api", transport=transport) as client:
+        registered = await register_mcp_tools(
+            client,
+            registry,
+            prefix="remote__",
+        )
+        if registered:
+            result = await executor.execute_async(registered[0], {})
+            print(result)
+```
+
+### Strict JSON Schema Validation Semantics
+
+`convert_mcp_tool()` builds a strict dynamic Pydantic input model that preserves the original MCP `input_schema` metadata while validating arguments locally before any remote MCP call is made:
+
+- **Optional vs. nullable & serialization:** Non-required properties may be omitted, but explicit `null` is rejected unless the schema permits `"null"` (for example `{"type": ["string", "null"]}`). Arguments are serialized with `exclude_unset=True` so omitted optional fields are not sent while explicit `null` values on nullable properties are preserved.
+- **Strict typing & defaults:** Strict validation prevents inappropriate coercions (`bool` is rejected for `integer`/`number`, numeric strings are rejected for `integer`/`number`, strings/ints are rejected for `boolean`, while JSON `number` accepts both `int` and `float`). Declared JSON Schema `default` values are validated at conversion time.
+- **Supported validation keywords:** `type`, `enum`, `const`, `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `minLength`, `maxLength`, `pattern`, array `items` / `minItems` / `maxItems`, nested `object` `properties` / `required`, and boolean `additionalProperties`. Pure annotation keywords (`title`, `description`, `default`, `examples`, `$schema`, `$id`, `$comment`, `readOnly`, `writeOnly`, `deprecated`) are preserved as metadata.
+- **Unsupported keywords rejected explicitly:** Any other validation or structural keyword (such as `$ref`, `oneOf`, `anyOf`, `allOf`, `not`, `if`/`then`/`else`, `patternProperties`, `dependentRequired`, `prefixItems`, `contains`, `uniqueItems`, `multipleOf`, `format`, or schema-valued `additionalProperties`) raises `MCPToolConversionError` during conversion rather than silently bypassing validation.
+
+### MCP Error Handling & Security Considerations
+
+- **Optional dependency isolation:** Connecting via `StdioTransportConfig` or `StreamableHTTPTransportConfig` without `mcp>=2.0.0,<3` (or `httpx2` for Streamable HTTP) raises `MCPDependencyError` with installation instructions. Missing SDK submodules or internal import failures in an installed SDK raise `MCPConfigurationError` instead of masking the failure.
+- **Ordered content preservation:** Remote MCP tool responses preserve text (`TextContent`), base64 images (`ImageContent`), embedded binary resources (`FileContent`), resource links (`ResourceContent`), structured content, errors (`ErrorContent`), and raw JSON metadata for unsupported content types in response order.
+- **Public MCP exception hierarchy:** All MCP client errors inherit from `MCPError`: `MCPDependencyError`, `MCPConfigurationError`, `MCPConnectionError`, `MCPSessionError`, `MCPToolError`, and `MCPToolConversionError`. `asyncio.CancelledError` is propagated without being swallowed.
+- **Collision protection & safe unregistration:** Registering conflicting tool names raises `DuplicateToolError` (from `simpletool.errors`) unless `namespace_tools=True` (`<server_name>__<tool_name>`), `prefix="..."`, or `replace=True` is used. Failed batch registration rolls back only newly added tools and restores any replaced entries. `unregister_mcp_tools()` removes only framework-generated MCP adapter instances and verifies `server_name` ownership when supplied, preserving ordinary local tools and other servers' tools.
+- **Secret safety, redirects & resource ownership:** `StdioTransportConfig.env` and `StreamableHTTPTransportConfig.headers` use `repr=False` so secrets never appear in `repr()` output. Streamable HTTP redirect handling is controlled by MCP SDK v2's same-origin, method-preserving redirect policy. Caller-injected `session` and `http_client` instances are never closed by `MCPClient`; internally owned transports and `httpx2.AsyncClient` instances are closed once on disconnect or connection failure.
+
 ## Current Scope & Limitations
 
-SimpleTool currently implements core tool definitions, validation, JSON Schema generation, `ToolRegistry`, `ToolExecutor`, `ExecutionContext`, `ToolLifecycle`, and four official AI provider adapters (`OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, `OllamaProvider`).
+SimpleTool currently implements core tool definitions, validation, JSON Schema generation, `ToolRegistry`, `ToolExecutor`, `ExecutionContext`, `ToolLifecycle`, four official AI provider adapters (`OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, `OllamaProvider`), and optional MCP client integration (`simpletool.mcp`).
 
 Planned for future milestones (not yet implemented):
 - Streaming responses and multimodal media inputs/outputs
 - Autonomous AI agent loops and multi-agent orchestration
-- MCP client/server integration
+- MCP server exposure, resources/prompts APIs, and legacy SSE transport (planned for M3.1+)
 - Dynamic plugin discovery and installation
 - Distributed execution, provider routing, and persistent storage
 
