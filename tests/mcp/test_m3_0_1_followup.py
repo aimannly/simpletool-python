@@ -95,15 +95,16 @@ async def test_target_a_protocol_fallback_fail_closed_on_malformed_32022():
             await MCPClient("fail_closed", session=sess, protocol_mode="auto").connect()
         assert sess.initialized == 0, f"Fail-open fallback triggered for {exc!r} (data={getattr(exc, 'data', None)!r})"
 
-    # Valid legacy-compatible -32022 and -32601 DO fall back
-    for ok_exc in (
-        RpcErr(-32022, "Unsupported version", {"supported": ["2025-11-25"]}),
-        RpcErr(-32601, "Method not found"),
-    ):
-        sess = ProbeSession(ok_exc)
-        async with MCPClient("ok_fb", session=sess, protocol_mode="auto") as client:
-            assert sess.initialized == 1
-            assert client.protocol_version == "2025-11-25"
+    # -32601 (Method not found) triggers documented legacy fallback; -32022 does not
+    sess_32601 = ProbeSession(RpcErr(-32601, "Method not found"))
+    async with MCPClient("ok_fb", session=sess_32601, protocol_mode="auto") as client:
+        assert sess_32601.initialized == 1
+        assert client.protocol_version == "2025-11-25"
+
+    sess_32022_leg = ProbeSession(RpcErr(-32022, "Unsupported version", {"supported": ["2025-11-25"]}))
+    with pytest.raises(MCPSessionError, match="Unsupported version"):
+        await MCPClient("no_fb_32022", session=sess_32022_leg, protocol_mode="auto").connect()
+    assert sess_32022_leg.initialized == 0
 
     # CancelledError propagates directly
     sess_cancel = ProbeSession(asyncio.CancelledError("cancelled"))

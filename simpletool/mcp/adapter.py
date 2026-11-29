@@ -709,19 +709,39 @@ def _is_valid_base64(value: Any) -> bool:
 
 
 def _extract_mcp_extra_metadata(item: Mapping[str, Any], handled_keys: frozenset[str]) -> Dict[str, Any]:
-    """Preserve non-primary MCP metadata (e.g. annotations, title, _meta) on Content extra fields."""
-    return {k: copy.deepcopy(v) for k, v in item.items() if k not in handled_keys and v is not None}
+    """
+    Preserve non-primary MCP metadata (including explicit null-valued metadata such as
+    ``annotations: None`` or custom extension fields) on Content extra fields via deep copy,
+    while preventing collisions with native Content model fields.
+    """
+    return {k: copy.deepcopy(v) for k, v in item.items() if k not in handled_keys}
 
 
 def _convert_embedded_resource_item(item: Mapping[str, Any], res: Mapping[str, Any]) -> Content:
-    """Convert an MCP embedded resource block without dropping MIME, annotations, or invalid blobs."""
+    """Convert an MCP embedded resource block without dropping MIME, annotations, or null/invalid blobs."""
     res_uri = res.get("uri")
     res_mime = res.get("mime_type") or res.get("mimeType")
-    extra = _extract_mcp_extra_metadata(item, frozenset({"type", "resource"}))
+    extra = _extract_mcp_extra_metadata(
+        item,
+        frozenset(
+            {
+                "type", "resource", "file", "file_name", "fileName",
+                "mime_type", "mimeType", "description", "text", "uri", "name",
+            }
+        ),
+    )
+    res_extra = _extract_mcp_extra_metadata(
+        res,
+        frozenset(
+            {"uri", "blob", "text", "mime_type", "mimeType", "file", "file_name", "fileName", "description", "type", "name"}
+        ),
+    )
+    for k, v in res_extra.items():
+        extra.setdefault(k, v)
     if isinstance(res_uri, str):
         extra.setdefault("mcp_resource_uri", res_uri)
 
-    if "blob" in res and res["blob"] is not None:
+    if "blob" in res:
         if _is_valid_base64(res["blob"]):
             return FileContent(
                 file=res["blob"],
@@ -729,7 +749,7 @@ def _convert_embedded_resource_item(item: Mapping[str, Any], res: Mapping[str, A
                 file_name=res_uri if isinstance(res_uri, str) else None,
                 **extra,
             )
-        # Invalid base64 blob: preserve complete raw block instead of silently dropping blob data
+        # Explicitly present null or invalid base64 blob: preserve complete raw block losslessly
         return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
 
     if isinstance(res.get("text"), str):
@@ -760,7 +780,9 @@ def _convert_single_raw_item(item: Mapping[str, Any]) -> Content:
     if item_type == "image":
         data = item.get("data")
         if _is_valid_base64(data):
-            extra = _extract_mcp_extra_metadata(item, frozenset({"type", "data", "mime_type", "mimeType"}))
+            extra = _extract_mcp_extra_metadata(
+                item, frozenset({"type", "data", "image", "mime_type", "mimeType", "description"})
+            )
             return ImageContent(image=data, mime_type=mime_type if isinstance(mime_type, str) else None, **extra)
         return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
 

@@ -417,11 +417,11 @@ async def test_c_protocol_negotiation_fallback_rules():
         assert s_32601.initialized == 1
         assert c1.protocol_version == "2025-11-25"
 
-    # 2. -32022 with legacy-compatible versions -> legacy fallback succeeds
-    s_32022_ok = ProbeSession(RpcErr(-32022, "Unsupported version", {"supported": ["2025-11-25"]}))
-    async with MCPClient("p2", session=s_32022_ok, protocol_mode="auto") as c2:
-        assert s_32022_ok.initialized == 1
-        assert c2.protocol_version == "2025-11-25"
+    # 2. -32022 with legacy-only version list MUST NOT trigger legacy initialize fallback
+    s_32022_legacy_only = ProbeSession(RpcErr(-32022, "Unsupported version", {"supported": ["2025-11-25"]}))
+    with pytest.raises(MCPSessionError, match="Unsupported version"):
+        await MCPClient("p2", session=s_32022_legacy_only, protocol_mode="auto").connect()
+    assert s_32022_legacy_only.initialized == 0
 
     # 3. -32022 with modern-only disjoint versions -> MUST NOT fall back
     s_32022_modern = ProbeSession(RpcErr(-32022, "Unsupported version", {"supported": ["2028-01-01"]}))

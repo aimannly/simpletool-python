@@ -33,12 +33,13 @@ ProtocolMode = Literal["auto", "legacy"]
 
 _MAX_PAGINATION_PAGES = 1000
 _MISSING = object()
-# Only documented legacy-compatibility signals:
-# -32601 (METHOD_NOT_FOUND: peer does not implement server/discover)
-# -32022 (UNSUPPORTED_PROTOCOL_VERSION: peer rejects modern version; checked for legacy compatibility)
-# Note: -32600 (INVALID_REQUEST) is intentionally excluded so invalid requests / auth / server errors propagate.
-_DISCOVER_FALLBACK_CODES = frozenset({-32601, -32022})
-_LEGACY_HANDSHAKE_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
+# Only documented legacy-compatibility signal:
+# -32601 (METHOD_NOT_FOUND: legacy peer does not implement server/discover).
+# -32022 (UNSUPPORTED_PROTOCOL_VERSION) is a recognized modern MCP error and MUST NOT
+# trigger legacy initialize() fallback; modern negotiation selects a mutual modern
+# version or surfaces the protocol error.
+_DISCOVER_FALLBACK_CODES = frozenset({-32601})
+_MODERN_PROTOCOL_VERSIONS = ("2026-07-28",)
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -96,37 +97,46 @@ def _import_mcp_module(module_name: str, *, package_label: str = "mcp") -> Any:
         ) from exc
 
 
+def _extract_rpc_error_code(exc: Exception) -> Any:
+    code = getattr(exc, "code", None)
+    if code is None:
+        err_data = getattr(exc, "error", None)
+        if err_data is not None:
+            code = getattr(err_data, "code", None)
+    return code
+
+
+def _select_mutual_modern_version(exc: Exception) -> Optional[str]:
+    """
+    For a modern -32022 (UnsupportedProtocolVersionError), return the highest
+    mutually supported modern protocol version if advertised in ``error.data["supported"]``.
+    """
+    if _extract_rpc_error_code(exc) != -32022:
+        return None
+    data = getattr(exc, "data", None)
+    if data is None:
+        err_data = getattr(exc, "error", None)
+        if err_data is not None:
+            data = getattr(err_data, "data", None)
+    if not isinstance(data, Mapping) or "supported" not in data:
+        return None
+    supported = data["supported"]
+    if not isinstance(supported, (list, tuple)) or not supported or not all(isinstance(v, str) for v in supported):
+        return None
+    mutual = [v for v in _MODERN_PROTOCOL_VERSIONS if v in supported]
+    return mutual[-1] if mutual else None
+
+
 def _is_sdk_discover_fallback_error(exc: Exception) -> bool:
     """
-    Return True only for authoritative MCP JSON-RPC signals indicating a peer
-    does not support modern ``server/discover`` and may accept legacy ``initialize()``.
+    Return True only for authoritative legacy discovery fallback signals (``-32601``
+    Method Not Found).
 
-    - ``-32601`` (Method not found): legacy server does not implement ``server/discover``.
-    - ``-32022`` (Unsupported protocol version): fallback only if the server did not
-      explicitly advertise a modern-only disjoint ``supported`` version list.
-    - ``-32600`` (Invalid request), transport errors, auth errors, and arbitrary server
-      errors return False so they propagate without being masked.
+    Modern ``-32022`` (UnsupportedProtocolVersionError), ``-32600`` (Invalid Request),
+    transport errors, auth errors, and arbitrary server errors return False so they
+    never trigger legacy ``initialize()`` downgrade.
     """
-    code = getattr(exc, "code", None)
-    err_data = getattr(exc, "error", None)
-    if code is None and err_data is not None:
-        code = getattr(err_data, "code", None)
-    if code not in _DISCOVER_FALLBACK_CODES:
-        return False
-
-    if code == -32022:
-        data = getattr(exc, "data", None)
-        if data is None and err_data is not None:
-            data = getattr(err_data, "data", None)
-        if not isinstance(data, Mapping) or "supported" not in data:
-            return False
-        supported = data["supported"]
-        if not isinstance(supported, (list, tuple)) or not supported:
-            return False
-        if not all(isinstance(v, str) for v in supported):
-            return False
-        return any(v in _LEGACY_HANDSHAKE_VERSIONS for v in supported)
-    return True
+    return _extract_rpc_error_code(exc) in _DISCOVER_FALLBACK_CODES
 
 
 class MCPClient:
@@ -285,6 +295,20 @@ class MCPClient:
         self._session = session
         self._connected = True
 
+    async def _retry_modern_discover(self, session: Any, discover_fn: Any, exc: Exception) -> bool:
+        mutual_modern = _select_mutual_modern_version(exc)
+        if mutual_modern is None:
+            return False
+        send_discover_fn = getattr(session, "send_discover", None)
+        if callable(send_discover_fn):
+            await send_discover_fn(mutual_modern)
+            return True
+        try:
+            await discover_fn(mutual_modern)
+            return True
+        except TypeError:
+            return False
+
     async def _negotiate_lowlevel_session(self, session: Any) -> None:
         """Negotiate protocol on a low-level ClientSession or injected session."""
         if self._protocol_mode == "legacy":
@@ -312,6 +336,8 @@ class MCPClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if await self._retry_modern_discover(session, discover_fn, exc):
+                    return
                 if callable(init_fn) and _is_sdk_discover_fallback_error(exc):
                     await init_fn()
                     return
