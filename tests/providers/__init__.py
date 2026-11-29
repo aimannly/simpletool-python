@@ -1,0 +1,1 @@
+"""Provider adapter test package."""

@@ -20,6 +20,12 @@ def read_long_description() -> str:
         return f.read()
 
 
+OPENAI_DEPS = ["openai>=1.66.0"]
+ANTHROPIC_DEPS = ["anthropic>=0.40.0"]
+GEMINI_DEPS = ["google-genai>=1.0.0"]
+OLLAMA_DEPS = ["ollama>=0.4.0"]
+MCP_DEPS = ["mcp>=2.0.0,<3"]
+
 setup(
     name="simpletool",
     version=read_version(),
@@ -41,6 +47,14 @@ setup(
         "psutil>=5.9.0",
         "typing-extensions",
     ],
+    extras_require={
+        "openai": OPENAI_DEPS,
+        "anthropic": ANTHROPIC_DEPS,
+        "gemini": GEMINI_DEPS,
+        "ollama": OLLAMA_DEPS,
+        "mcp": MCP_DEPS,
+        "all-providers": OPENAI_DEPS + ANTHROPIC_DEPS + GEMINI_DEPS + OLLAMA_DEPS,
+    },
     include_package_data=True,
     classifiers=[
         "License :: OSI Approved :: MIT License",
