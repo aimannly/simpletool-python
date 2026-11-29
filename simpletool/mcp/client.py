@@ -39,7 +39,6 @@ _MISSING = object()
 # trigger legacy initialize() fallback; modern negotiation selects a mutual modern
 # version or surfaces the protocol error.
 _DISCOVER_FALLBACK_CODES = frozenset({-32601})
-_MODERN_PROTOCOL_VERSIONS = ("2026-07-28",)
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -104,27 +103,6 @@ def _extract_rpc_error_code(exc: Exception) -> Any:
         if err_data is not None:
             code = getattr(err_data, "code", None)
     return code
-
-
-def _select_mutual_modern_version(exc: Exception) -> Optional[str]:
-    """
-    For a modern -32022 (UnsupportedProtocolVersionError), return the highest
-    mutually supported modern protocol version if advertised in ``error.data["supported"]``.
-    """
-    if _extract_rpc_error_code(exc) != -32022:
-        return None
-    data = getattr(exc, "data", None)
-    if data is None:
-        err_data = getattr(exc, "error", None)
-        if err_data is not None:
-            data = getattr(err_data, "data", None)
-    if not isinstance(data, Mapping) or "supported" not in data:
-        return None
-    supported = data["supported"]
-    if not isinstance(supported, (list, tuple)) or not supported or not all(isinstance(v, str) for v in supported):
-        return None
-    mutual = [v for v in _MODERN_PROTOCOL_VERSIONS if v in supported]
-    return mutual[-1] if mutual else None
 
 
 def _is_sdk_discover_fallback_error(exc: Exception) -> bool:
@@ -244,19 +222,12 @@ class MCPClient:
         try:
             transport_cm = self._build_transport_context(stack)
             mcp_mod = _import_mcp_module("mcp")
-            sdk_client_cls = getattr(mcp_mod, "Client", None)
-            if sdk_client_cls is not None:
-                sdk_client = await stack.enter_async_context(
-                    sdk_client_cls(transport_cm, mode=self._protocol_mode)
-                )
-                session = getattr(sdk_client, "session", sdk_client)
-            else:
-                streams = await stack.enter_async_context(transport_cm)
-                read_stream, write_stream = self._unpack_streams(streams)
-                session_cls = getattr(mcp_mod, "ClientSession")
-                session = await stack.enter_async_context(session_cls(read_stream, write_stream))
-                await self._negotiate_lowlevel_session(session)
-                sdk_client = None
+            streams = await stack.enter_async_context(transport_cm)
+            read_stream, write_stream = self._unpack_streams(streams)
+            session_cls = getattr(mcp_mod, "ClientSession")
+            session = await stack.enter_async_context(session_cls(read_stream, write_stream))
+            await self._negotiate_lowlevel_session(session)
+            sdk_client = None
         except asyncio.CancelledError:
             self._reset_state()
             await stack.aclose()
@@ -295,37 +266,22 @@ class MCPClient:
         self._session = session
         self._connected = True
 
-    async def _retry_modern_discover(self, session: Any, discover_fn: Any, exc: Exception) -> bool:
-        mutual_modern = _select_mutual_modern_version(exc)
-        if mutual_modern is None:
-            return False
-        send_discover_fn = getattr(session, "send_discover", None)
-        if callable(send_discover_fn):
-            await send_discover_fn(mutual_modern)
-            return True
-        try:
-            await discover_fn(mutual_modern)
-            return True
-        except TypeError:
-            return False
-
     async def _negotiate_lowlevel_session(self, session: Any) -> None:
-        """Negotiate protocol on a low-level ClientSession or injected session."""
+        """
+        Negotiate protocol on a ``ClientSession`` or caller-injected session.
+
+        - ``protocol_mode="legacy"`` calls ``session.initialize()`` directly.
+        - ``protocol_mode="auto"`` delegates modern discovery, single ``-32022``
+          mutual-version retry, and protocol state adoption to ``session.discover()``.
+          Only ``-32601`` (Method Not Found) triggers fallback to ``session.initialize()``;
+          ``-32022`` (UnsupportedProtocolVersionError), ``-32600``, transport/auth errors,
+          and ``asyncio.CancelledError`` propagate without legacy downgrade.
+        """
         if self._protocol_mode == "legacy":
             init_fn = getattr(session, "initialize", None)
             if callable(init_fn):
                 await init_fn()
             return
-
-        if callable(getattr(session, "send_discover", None)) and callable(getattr(session, "adopt", None)):
-            try:
-                probe_mod = importlib.import_module("mcp.client._probe")
-                negotiate_auto = getattr(probe_mod, "negotiate_auto", None)
-                if callable(negotiate_auto):
-                    await negotiate_auto(session)
-                    return
-            except ImportError:
-                pass
 
         discover_fn = getattr(session, "discover", None)
         init_fn = getattr(session, "initialize", None)
@@ -336,8 +292,6 @@ class MCPClient:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                if await self._retry_modern_discover(session, discover_fn, exc):
-                    return
                 if callable(init_fn) and _is_sdk_discover_fallback_error(exc):
                     await init_fn()
                     return

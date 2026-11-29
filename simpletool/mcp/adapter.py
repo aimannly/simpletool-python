@@ -718,9 +718,13 @@ def _extract_mcp_extra_metadata(item: Mapping[str, Any], handled_keys: frozenset
 
 
 def _convert_embedded_resource_item(item: Mapping[str, Any], res: Mapping[str, Any]) -> Content:
-    """Convert an MCP embedded resource block without dropping MIME, annotations, or null/invalid blobs."""
+    """Convert an MCP embedded resource block without dropping MIME, description, annotations, or blobs."""
     res_uri = res.get("uri")
     res_mime = res.get("mime_type") or res.get("mimeType")
+    raw_desc = res["description"] if "description" in res else item.get("description")
+    has_desc = "description" in res or "description" in item
+    desc_str = raw_desc if isinstance(raw_desc, str) else None
+
     extra = _extract_mcp_extra_metadata(
         item,
         frozenset(
@@ -747,6 +751,7 @@ def _convert_embedded_resource_item(item: Mapping[str, Any], res: Mapping[str, A
                 file=res["blob"],
                 mime_type=res_mime if isinstance(res_mime, str) else None,
                 file_name=res_uri if isinstance(res_uri, str) else None,
+                description=desc_str,
                 **extra,
             )
         # Explicitly present null or invalid base64 blob: preserve complete raw block losslessly
@@ -755,12 +760,15 @@ def _convert_embedded_resource_item(item: Mapping[str, Any], res: Mapping[str, A
     if isinstance(res.get("text"), str):
         if isinstance(res_mime, str):
             extra.setdefault("mime_type", res_mime)
+        if has_desc:
+            extra.setdefault("description", copy.deepcopy(raw_desc))
         return TextContent(text=res["text"], **extra)
 
     if isinstance(res_uri, str):
         return ResourceContent(
             uri=res_uri,
             name=res_uri,
+            description=desc_str,
             mime_type=res_mime if isinstance(res_mime, str) else None,
             **extra,
         )
@@ -780,10 +788,16 @@ def _convert_single_raw_item(item: Mapping[str, Any]) -> Content:
     if item_type == "image":
         data = item.get("data")
         if _is_valid_base64(data):
+            desc = item.get("description") if isinstance(item.get("description"), str) else None
             extra = _extract_mcp_extra_metadata(
                 item, frozenset({"type", "data", "image", "mime_type", "mimeType", "description"})
             )
-            return ImageContent(image=data, mime_type=mime_type if isinstance(mime_type, str) else None, **extra)
+            return ImageContent(
+                image=data,
+                mime_type=mime_type if isinstance(mime_type, str) else None,
+                description=desc,
+                **extra,
+            )
         return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
 
     if item_type == "resource_link" and isinstance(item.get("uri"), str):

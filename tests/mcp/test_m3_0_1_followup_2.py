@@ -45,31 +45,16 @@ async def test_task_a_protocol_32022_never_downgrades_to_legacy_initialize():
             self.initialized += 1
             self.protocol_version = "2025-11-25"
 
-    # Case 1: supported = ["2026-07-28", "2025-11-25"] -> modern negotiation, NO initialize fallback
-    s1 = ModernNegotiationSession(
-        RpcErr(-32022, "Unsupported protocol version", {"supported": ["2026-07-28", "2025-11-25"]})
-    )
-    async with MCPClient("case1", session=s1, protocol_mode="auto") as c1:
-        assert s1.discover_calls == [None, "2026-07-28"]
-        assert s1.initialized == 0
-        assert c1.protocol_version == "2026-07-28"
-
-    # Case 2: supported = ["2025-11-25"] -> NO initialize fallback, surface protocol error
-    s2 = ModernNegotiationSession(
-        RpcErr(-32022, "Unsupported protocol version", {"supported": ["2025-11-25"]})
-    )
-    with pytest.raises(MCPSessionError, match="Unsupported protocol version"):
-        await MCPClient("case2", session=s2, protocol_mode="auto").connect()
-    assert s2.initialized == 0
-
-    # Case 3: supported = ["2026-07-28"] -> modern negotiation, NO initialize fallback
-    s3 = ModernNegotiationSession(
-        RpcErr(-32022, "Unsupported protocol version", {"supported": ["2026-07-28"]})
-    )
-    async with MCPClient("case3", session=s3, protocol_mode="auto") as c3:
-        assert s3.discover_calls == [None, "2026-07-28"]
-        assert s3.initialized == 0
-        assert c3.protocol_version == "2026-07-28"
+    # Case 1 & 3: if discover() itself fails with -32022 (after SDK's own retry), wrapper MUST NOT
+    # perform a duplicate retry or downgrade to legacy initialize().
+    for supported_list in (["2026-07-28", "2025-11-25"], ["2025-11-25"], ["2026-07-28"]):
+        s = ModernNegotiationSession(
+            RpcErr(-32022, "Unsupported protocol version", {"supported": supported_list})
+        )
+        with pytest.raises(MCPSessionError, match="Unsupported protocol version"):
+            await MCPClient("no_dup_retry", session=s, protocol_mode="auto").connect()
+        assert len(s.discover_calls) == 1
+        assert s.initialized == 0
 
     # Case 4: supported absent, null, malformed, or empty -> NO legacy fallback, surface error
     for bad_data in (None, {}, {"supported": None}, {"supported": "2026-07-28"}, {"supported": []}):

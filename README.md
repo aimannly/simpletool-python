@@ -507,7 +507,7 @@ pip install ".[mcp]"
 
 ### Protocol Negotiation, Pagination & Execution (Stdio & Streamable HTTP)
 
-`MCPClient` defaults to `protocol_mode="auto"`, using MCP SDK v2's `mcp.Client(mode="auto")` to probe `server/discover` (negotiating the `2026-07-28` protocol) and falling back to the legacy `initialize` handshake only when the server indicates legacy compatibility. Pass `protocol_mode="legacy"` to force the pre-2026 handshake. `list_tools()` automatically follows `next_cursor` pagination until all pages are collected.
+`MCPClient` defaults to `protocol_mode="auto"`, delegating modern `server/discover` negotiation, single `-32022` mutual-version retry, and protocol state adoption to MCP SDK v2's `ClientSession.discover()`, and falling back to legacy `ClientSession.initialize()` only on `-32601` (Method Not Found). Pass `protocol_mode="legacy"` to force the pre-2026 handshake. `list_tools()` automatically follows `next_cursor` pagination until all pages are collected.
 
 ```python
 from simpletool import ToolExecutor, ToolRegistry
