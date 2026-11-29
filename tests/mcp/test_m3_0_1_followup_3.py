@@ -263,10 +263,10 @@ async def test_real_sdk_32022_no_common_modern_and_repeated_32022_never_downgrad
     """
     mcp_types = pytest.importorskip("mcp.types")
 
-    # 1. No common modern version
+    # 1. Disjoint modern-only server (no common modern version and no legacy handshake version)
     seen_1 = []
 
-    def handler_legacy_only(req_id, method, params):
+    def handler_modern_incompatible(req_id, method, params):
         seen_1.append(method)
         return mcp_types.JSONRPCError(
             jsonrpc="2.0",
@@ -275,13 +275,13 @@ async def test_real_sdk_32022_no_common_modern_and_repeated_32022_never_downgrad
                 code=-32022,
                 message="Unsupported protocol version",
                 data={
-                    "supported": ["2025-11-25"],
+                    "supported": ["2099-01-01"],
                     "requested": "2026-07-28",
                 },
             ),
         )
 
-    transport_1, closed_1 = _make_raw_jsonrpc_transport(handler_legacy_only)
+    transport_1, closed_1 = _make_raw_jsonrpc_transport(handler_modern_incompatible)
     c1 = MCPClient("no_common_modern", transport_factory=transport_1, protocol_mode="auto")
     with pytest.raises(MCPConnectionError, match="Unsupported protocol version"):
         await c1.connect()

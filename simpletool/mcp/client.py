@@ -108,13 +108,39 @@ def _extract_rpc_error_code(exc: Exception) -> Any:
 def _is_sdk_discover_fallback_error(exc: Exception) -> bool:
     """
     Return True only for authoritative legacy discovery fallback signals (``-32601``
-    Method Not Found).
+    Method Not Found) used on raw uninitialized low-level/injected sessions.
 
     Modern ``-32022`` (UnsupportedProtocolVersionError), ``-32600`` (Invalid Request),
     transport errors, auth errors, and arbitrary server errors return False so they
     never trigger legacy ``initialize()`` downgrade.
     """
     return _extract_rpc_error_code(exc) in _DISCOVER_FALLBACK_CODES
+
+
+def _format_connection_error(exc: BaseException) -> str:
+    """Unwrap single-sub-exception TaskGroup/ExceptionGroup wrappers for actionable error messages."""
+    current: BaseException = exc
+    while True:
+        sub = getattr(current, "exceptions", None)
+        if isinstance(sub, tuple) and len(sub) == 1 and isinstance(sub[0], BaseException):
+            current = sub[0]
+            continue
+        break
+    return str(current)
+
+
+def _is_session_already_negotiated(session: Any) -> bool:
+    """
+    Return True when a caller-injected session has already completed protocol
+    negotiation (modern discovery or legacy initialization) and has populated
+    protocol state.
+    """
+    if getattr(session, "discover_result", None) is not None:
+        return True
+    if getattr(session, "initialize_result", None) is not None:
+        return True
+    proto = getattr(session, "protocol_version", None)
+    return isinstance(proto, str) and bool(proto.strip())
 
 
 class MCPClient:
@@ -222,12 +248,19 @@ class MCPClient:
         try:
             transport_cm = self._build_transport_context(stack)
             mcp_mod = _import_mcp_module("mcp")
-            streams = await stack.enter_async_context(transport_cm)
-            read_stream, write_stream = self._unpack_streams(streams)
-            session_cls = getattr(mcp_mod, "ClientSession")
-            session = await stack.enter_async_context(session_cls(read_stream, write_stream))
-            await self._negotiate_lowlevel_session(session)
-            sdk_client = None
+            sdk_client_cls = getattr(mcp_mod, "Client", None)
+            if callable(sdk_client_cls):
+                sdk_client = await stack.enter_async_context(
+                    sdk_client_cls(transport_cm, mode=self._protocol_mode)
+                )
+                session = sdk_client.session
+            else:
+                streams = await stack.enter_async_context(transport_cm)
+                read_stream, write_stream = self._unpack_streams(streams)
+                session_cls = getattr(mcp_mod, "ClientSession")
+                session = await stack.enter_async_context(session_cls(read_stream, write_stream))
+                await self._negotiate_lowlevel_session(session)
+                sdk_client = None
         except asyncio.CancelledError:
             self._reset_state()
             await stack.aclose()
@@ -240,7 +273,7 @@ class MCPClient:
             self._reset_state()
             await stack.aclose()
             raise MCPConnectionError(
-                f"Failed to connect to MCP server '{self._server_name}': {exc}",
+                f"Failed to connect to MCP server '{self._server_name}': {_format_connection_error(exc)}",
                 server_name=self._server_name,
             ) from exc
 
@@ -251,17 +284,18 @@ class MCPClient:
         return self
 
     async def _connect_injected_session(self) -> None:
-        """Initialize or negotiate a caller-owned session without taking ownership."""
+        """Borrow a caller-owned session without taking ownership or re-negotiating if already ready."""
         session = self._injected_session
-        try:
-            await self._negotiate_lowlevel_session(session)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            raise MCPSessionError(
-                f"Failed to initialize injected MCP session for '{self._server_name}': {exc}",
-                server_name=self._server_name,
-            ) from exc
+        if not _is_session_already_negotiated(session):
+            try:
+                await self._negotiate_lowlevel_session(session)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                raise MCPSessionError(
+                    f"Failed to initialize injected MCP session for '{self._server_name}': {exc}",
+                    server_name=self._server_name,
+                ) from exc
         self._sdk_client = None
         self._session = session
         self._connected = True
