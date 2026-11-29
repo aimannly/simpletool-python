@@ -96,7 +96,7 @@ async def test_optional_mcp_dependency_error():
 
     def fake_import(name: str, package=None):
         if name == "mcp" or name.startswith("mcp."):
-            raise ImportError("No module named 'mcp'")
+            raise ModuleNotFoundError("No module named 'mcp'", name="mcp")
         return real_import(name, package)
 
     with patch("simpletool.mcp.client.importlib.import_module", side_effect=fake_import):

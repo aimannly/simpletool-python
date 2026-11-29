@@ -30,9 +30,9 @@ class StdioTransportConfig(BaseModel):
     )
     cwd: Optional[str] = Field(default=None, description="Optional working directory")
 
-    @field_validator("command")
+    @field_validator("command", mode="before")
     @classmethod
-    def _validate_command(cls, value: str) -> str:
+    def _validate_command(cls, value: Any) -> str:
         if not isinstance(value, str) or not value.strip():
             raise ValueError("command must be a non-empty string")
         return value.strip()
@@ -42,9 +42,14 @@ class StdioTransportConfig(BaseModel):
     def _validate_args(cls, value: Any) -> Tuple[str, ...]:
         if value is None:
             return ()
-        if isinstance(value, (list, tuple)):
-            return tuple(str(a) for a in value)
-        raise ValueError("args must be a list or tuple of strings")
+        if not isinstance(value, (list, tuple)):
+            raise ValueError("args must be a list or tuple of strings")
+        validated = []
+        for idx, item in enumerate(value):
+            if not isinstance(item, str):
+                raise ValueError(f"args[{idx}] must be a string, got {type(item).__name__}")
+            validated.append(item)
+        return tuple(validated)
 
     @field_validator("env", mode="before")
     @classmethod
@@ -53,7 +58,23 @@ class StdioTransportConfig(BaseModel):
             return None
         if not isinstance(value, Mapping):
             raise ValueError("env must be a mapping of string keys to string values")
-        return {str(k): str(v) for k, v in value.items()}
+        validated: Dict[str, str] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError(f"env keys must be non-empty strings, got {type(k).__name__}")
+            if not isinstance(v, str):
+                raise ValueError(f"env value for key '{k}' must be a string, got {type(v).__name__}")
+            validated[k] = v
+        return validated
+
+    @field_validator("cwd", mode="before")
+    @classmethod
+    def _validate_cwd(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("cwd must be a non-empty string when provided")
+        return value.strip()
 
 
 class StreamableHTTPTransportConfig(BaseModel):
@@ -99,9 +120,9 @@ class StreamableHTTPTransportConfig(BaseModel):
         description="Optional caller-owned httpx2.AsyncClient (never closed by MCPClient)",
     )
 
-    @field_validator("url")
+    @field_validator("url", mode="before")
     @classmethod
-    def _validate_url(cls, value: str) -> str:
+    def _validate_url(cls, value: Any) -> str:
         if not isinstance(value, str) or not value.strip():
             raise ValueError("url must be a non-empty string")
         parsed = urlparse(value.strip())
@@ -115,8 +136,15 @@ class StreamableHTTPTransportConfig(BaseModel):
         if value is None:
             return None
         if not isinstance(value, Mapping):
-            raise ValueError("headers must be a mapping of string header names to values")
-        return {str(k): str(v) for k, v in value.items()}
+            raise ValueError("headers must be a mapping of string header names to string values")
+        validated: Dict[str, str] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError(f"header names must be non-empty strings, got {type(k).__name__}")
+            if not isinstance(v, str):
+                raise ValueError(f"header value for '{k}' must be a string, got {type(v).__name__}")
+            validated[k] = v
+        return validated
 
     @model_validator(mode="after")
     def _validate_http_client_conflict(self) -> "StreamableHTTPTransportConfig":

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from contextlib import AsyncExitStack
 import copy
 import importlib
+import importlib.util
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Literal, Optional, Union
 
@@ -32,7 +33,12 @@ ProtocolMode = Literal["auto", "legacy"]
 
 _MAX_PAGINATION_PAGES = 1000
 _MISSING = object()
-_DISCOVER_FALLBACK_CODES = frozenset({-32601, -32600, -32022})
+# Only documented legacy-compatibility signals:
+# -32601 (METHOD_NOT_FOUND: peer does not implement server/discover)
+# -32022 (UNSUPPORTED_PROTOCOL_VERSION: peer rejects modern version; checked for legacy compatibility)
+# Note: -32600 (INVALID_REQUEST) is intentionally excluded so invalid requests / auth / server errors propagate.
+_DISCOVER_FALLBACK_CODES = frozenset({-32601, -32022})
+_LEGACY_HANDSHAKE_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"})
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -54,23 +60,69 @@ def _get_raw_field(obj: Any, key: str, default: Any = _MISSING) -> Any:
 
 
 def _import_mcp_module(module_name: str, *, package_label: str = "mcp") -> Any:
-    """Lazily import a module from the official MCP SDK v2 stack."""
+    """
+    Lazily import a module from the official MCP SDK v2 stack.
+
+    Distinguishes:
+    1. Root optional package genuinely not installed -> ``MCPDependencyError``.
+    2. Root package installed, but required SDK v2 submodule missing -> ``MCPConfigurationError``.
+    3. Internal transitive ``ImportError`` inside an installed SDK -> ``MCPConfigurationError``.
+    """
+    root_pkg = module_name.split(".", 1)[0]
     try:
         return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        missing_name = getattr(exc, "name", None)
+        if missing_name == root_pkg or (missing_name is None and importlib.util.find_spec(root_pkg) is None):
+            raise MCPDependencyError(package=package_label, extra="mcp") from exc
+        if missing_name == module_name or (missing_name and missing_name.startswith(f"{root_pkg}.")):
+            raise MCPConfigurationError(
+                f"Installed '{root_pkg}' package is incompatible or missing required submodule "
+                f"'{module_name}' (MCP SDK v2 / mcp>=2.0.0,<3 is required): {exc}",
+                details={"module": module_name, "missing": missing_name},
+            ) from exc
+        raise MCPConfigurationError(
+            f"Failed to import '{module_name}' due to an internal SDK dependency import error "
+            f"(missing '{missing_name}'): {exc}",
+            details={"module": module_name, "missing": missing_name},
+        ) from exc
     except ImportError as exc:
-        raise MCPDependencyError(package=package_label, extra="mcp") from exc
+        spec = importlib.util.find_spec(root_pkg)
+        if spec is None or getattr(spec, "origin", None) is None:
+            raise MCPDependencyError(package=package_label, extra="mcp") from exc
+        raise MCPConfigurationError(
+            f"Failed to import '{module_name}' due to an internal SDK import failure: {exc}",
+            details={"module": module_name},
+        ) from exc
 
 
 def _is_sdk_discover_fallback_error(exc: Exception) -> bool:
     """
-    Return True only for official MCP JSON-RPC errors that indicate
-    ``server/discover`` is unsupported by a legacy peer.
+    Return True only for authoritative MCP JSON-RPC signals indicating a peer
+    does not support modern ``server/discover`` and may accept legacy ``initialize()``.
+
+    - ``-32601`` (Method not found): legacy server does not implement ``server/discover``.
+    - ``-32022`` (Unsupported protocol version): fallback only if the server did not
+      explicitly advertise a modern-only disjoint ``supported`` version list.
+    - ``-32600`` (Invalid request), transport errors, auth errors, and arbitrary server
+      errors return False so they propagate without being masked.
     """
     code = getattr(exc, "code", None)
-    if code is None:
-        err_data = getattr(exc, "error", None)
+    err_data = getattr(exc, "error", None)
+    if code is None and err_data is not None:
         code = getattr(err_data, "code", None)
-    return code in _DISCOVER_FALLBACK_CODES
+    if code not in _DISCOVER_FALLBACK_CODES:
+        return False
+
+    if code == -32022:
+        data = getattr(exc, "data", None)
+        if data is None and err_data is not None:
+            data = getattr(err_data, "data", None)
+        if isinstance(data, Mapping) and "supported" in data:
+            supported = data["supported"]
+            if isinstance(supported, (list, tuple)) and not any(v in _LEGACY_HANDSHAKE_VERSIONS for v in supported):
+                return False
+    return True
 
 
 class MCPClient:
@@ -185,7 +237,6 @@ class MCPClient:
                 )
                 session = getattr(sdk_client, "session", sdk_client)
             else:
-                # Low-level fallback for unit test mocks exposing only ClientSession
                 streams = await stack.enter_async_context(transport_cm)
                 read_stream, write_stream = self._unpack_streams(streams)
                 session_cls = getattr(mcp_mod, "ClientSession")
@@ -238,7 +289,6 @@ class MCPClient:
                 await init_fn()
             return
 
-        # Try official SDK negotiate_auto if this is a real ClientSession with send_discover
         if callable(getattr(session, "send_discover", None)) and callable(getattr(session, "adopt", None)):
             try:
                 probe_mod = importlib.import_module("mcp.client._probe")
@@ -293,12 +343,11 @@ class MCPClient:
             http_fn = getattr(mcp_http, "streamable_http_client", None)
             if http_fn is None:
                 raise MCPConfigurationError(
-                    "Installed 'mcp' SDK does not expose 'streamable_http_client' (MCP SDK v2 / mcp>=2.0.0 is required)",
+                    "Installed 'mcp' SDK does not expose 'streamable_http_client' (MCP SDK v2 / mcp>=2.0.0,<3 is required)",
                     server_name=self._server_name,
                 )
 
             if self._transport_config.http_client is not None:
-                # Caller-owned http_client: pass directly, never close it
                 http_client = self._transport_config.http_client
             else:
                 http_client = self._build_owned_httpx2_client(stack)

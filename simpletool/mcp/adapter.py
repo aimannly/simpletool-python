@@ -6,10 +6,16 @@ Implements strict JSON Schema semantics:
 - Nullable properties preserve explicit ``null`` in serialized arguments via ``exclude_unset=True``.
 - Strict scalar/array/object typing prevents inappropriate coercions (e.g. ``bool`` -> ``int``,
   numeric strings -> numbers, strings -> booleans).
+- ``enum`` and ``const`` compose with declared ``type`` and all applicable constraints.
+- ``required`` properties absent from ``properties`` are enforced (or rejected if contradictory
+  with ``additionalProperties: false``).
+- Schemas without an explicit ``type`` enforce applicable constraints conditionally per JSON Schema.
 - Declared JSON Schema ``default`` values are validated at conversion time.
-- Unsupported validation keywords are explicitly rejected with ``MCPToolConversionError``.
+- Unsupported validation keywords and invalid schemas raise ``MCPToolConversionError``.
+- Preserves ordered MCP content blocks (text, image, resource/file, structured, and raw fallback).
 """
 import asyncio
+import base64
 from collections.abc import Mapping
 import copy
 import json
@@ -27,8 +33,8 @@ from pydantic import (
     StrictInt,
     StrictStr,
     TypeAdapter,
-    ValidationError as PydanticValidationError,
     create_model,
+    model_validator,
 )
 
 from simpletool.asyncio import SimpleTool as AsyncSimpleTool
@@ -38,7 +44,14 @@ from simpletool.mcp.errors import MCPError, MCPToolConversionError
 from simpletool.mcp.models import MCPToolMetadata, MCPToolResult
 from simpletool.models import SimpleInputModel
 from simpletool.registry import ToolRegistry
-from simpletool.types import Content, ErrorContent, TextContent
+from simpletool.types import (
+    Content,
+    ErrorContent,
+    FileContent,
+    ImageContent,
+    ResourceContent,
+    TextContent,
+)
 
 
 class _MCPAdapterMixin:
@@ -113,6 +126,14 @@ def _is_mcp_adapter_tool(tool: Any) -> bool:
     return isinstance(tool, _MCPAdapterMixin)
 
 
+def _is_json_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_non_negative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _json_equal(a: Any, b: Any) -> bool:
     """Strict JSON equality where bool never equals int (True != 1, False != 0)."""
     if isinstance(a, bool) or isinstance(b, bool):
@@ -137,59 +158,40 @@ def _check_allowed_keywords(
             )
 
 
-def _build_const_or_enum_type(
+def _validate_and_extract_scalar_constraints(
     prop_schema: Mapping[str, Any],
     *,
     metadata: MCPToolMetadata,
     path: str,
-) -> Optional[Any]:
-    if "const" in prop_schema:
-        const_val = copy.deepcopy(prop_schema["const"])
-
-        def _validate_const(v: Any) -> Any:
-            if not _json_equal(v, const_val):
-                raise ValueError(f"Input must equal {const_val!r}")
-            return v
-
-        return Annotated[Any, AfterValidator(_validate_const)]
-
-    if "enum" in prop_schema:
-        enum_vals = prop_schema["enum"]
-        if not isinstance(enum_vals, list) or not enum_vals:
-            raise MCPToolConversionError(
-                f"MCP tool '{metadata.name}' schema at '{path}' has invalid or empty 'enum'",
-                server_name=metadata.server_name,
-                tool_name=metadata.name,
-            )
-        allowed = copy.deepcopy(enum_vals)
-
-        def _validate_enum(v: Any) -> Any:
-            if not any(_json_equal(v, candidate) for candidate in allowed):
-                raise ValueError(f"Input must be one of {allowed!r}")
-            return v
-
-        return Annotated[Any, AfterValidator(_validate_enum)]
-    return None
-
-
-def _apply_scalar_constraints(
-    prop_schema: Mapping[str, Any],
-    field_kwargs: Dict[str, Any],
-    *,
-    metadata: MCPToolMetadata,
-    path: str,
-) -> None:
-    constraint_map = (
+) -> Dict[str, Any]:
+    """Validate constraint keyword value types at conversion time and return Pydantic Field kwargs."""
+    constraints: Dict[str, Any] = {}
+    for schema_key, field_key in (
         ("minimum", "ge"),
         ("maximum", "le"),
         ("exclusiveMinimum", "gt"),
         ("exclusiveMaximum", "lt"),
-        ("minLength", "min_length"),
-        ("maxLength", "max_length"),
-    )
-    for schema_key, field_key in constraint_map:
+    ):
         if schema_key in prop_schema:
-            field_kwargs[field_key] = prop_schema[schema_key]
+            val = prop_schema[schema_key]
+            if not _is_json_number(val):
+                raise MCPToolConversionError(
+                    f"MCP tool '{metadata.name}' schema at '{path}' has non-numeric '{schema_key}': {val!r}",
+                    server_name=metadata.server_name,
+                    tool_name=metadata.name,
+                )
+            constraints[field_key] = val
+
+    for schema_key, field_key in (("minLength", "min_length"), ("maxLength", "max_length")):
+        if schema_key in prop_schema:
+            val = prop_schema[schema_key]
+            if not _is_non_negative_int(val):
+                raise MCPToolConversionError(
+                    f"MCP tool '{metadata.name}' schema at '{path}' has invalid '{schema_key}': {val!r}",
+                    server_name=metadata.server_name,
+                    tool_name=metadata.name,
+                )
+            constraints[field_key] = val
 
     if "pattern" in prop_schema:
         pat = prop_schema["pattern"]
@@ -207,7 +209,49 @@ def _apply_scalar_constraints(
                 server_name=metadata.server_name,
                 tool_name=metadata.name,
             ) from exc
-        field_kwargs["pattern"] = pat
+        constraints["pattern"] = pat
+
+    return constraints
+
+
+def _attach_const_or_enum_validators(
+    base_type: Any,
+    prop_schema: Mapping[str, Any],
+    *,
+    metadata: MCPToolMetadata,
+    path: str,
+) -> Any:
+    """Compose const and/or enum checks ON TOP of base_type (never bypassing type or constraints)."""
+    result_type = base_type
+
+    if "const" in prop_schema:
+        const_val = copy.deepcopy(prop_schema["const"])
+
+        def _validate_const(v: Any) -> Any:
+            if not _json_equal(v, const_val):
+                raise ValueError(f"Input must equal {const_val!r}")
+            return v
+
+        result_type = Annotated[result_type, AfterValidator(_validate_const)]
+
+    if "enum" in prop_schema:
+        enum_vals = prop_schema["enum"]
+        if not isinstance(enum_vals, list) or not enum_vals:
+            raise MCPToolConversionError(
+                f"MCP tool '{metadata.name}' schema at '{path}' has invalid or empty 'enum'",
+                server_name=metadata.server_name,
+                tool_name=metadata.name,
+            )
+        allowed = copy.deepcopy(enum_vals)
+
+        def _validate_enum(v: Any) -> Any:
+            if not any(_json_equal(v, candidate) for candidate in allowed):
+                raise ValueError(f"Input must be one of {allowed!r}")
+            return v
+
+        result_type = Annotated[result_type, AfterValidator(_validate_enum)]
+
+    return result_type
 
 
 def _build_array_type(
@@ -217,10 +261,17 @@ def _build_array_type(
     metadata: MCPToolMetadata,
     path: str,
 ) -> Any:
-    if "minItems" in prop_schema:
-        field_kwargs["min_length"] = prop_schema["minItems"]
-    if "maxItems" in prop_schema:
-        field_kwargs["max_length"] = prop_schema["maxItems"]
+    for schema_key, field_key in (("minItems", "min_length"), ("maxItems", "max_length")):
+        if schema_key in prop_schema:
+            val = prop_schema[schema_key]
+            if not _is_non_negative_int(val):
+                raise MCPToolConversionError(
+                    f"MCP tool '{metadata.name}' schema at '{path}' has invalid '{schema_key}': {val!r}",
+                    server_name=metadata.server_name,
+                    tool_name=metadata.name,
+                )
+            field_kwargs[field_key] = val
+
     items_schema = prop_schema.get("items")
     if items_schema is None:
         return Annotated[List[Any], Strict()]
@@ -241,6 +292,107 @@ def _build_array_type(
     return Annotated[List[item_type], Strict()]  # type: ignore[valid-type]
 
 
+def _check_numeric_bounds(value: Any, constraints: Mapping[str, Any]) -> None:
+    if "ge" in constraints and value < constraints["ge"]:
+        raise ValueError(f"Input should be greater than or equal to {constraints['ge']}")
+    if "le" in constraints and value > constraints["le"]:
+        raise ValueError(f"Input should be less than or equal to {constraints['le']}")
+    if "gt" in constraints and value <= constraints["gt"]:
+        raise ValueError(f"Input should be greater than {constraints['gt']}")
+    if "lt" in constraints and value >= constraints["lt"]:
+        raise ValueError(f"Input should be less than {constraints['lt']}")
+
+
+def _check_string_bounds(value: str, constraints: Mapping[str, Any], compiled_pattern: Any) -> None:
+    if "min_length" in constraints and len(value) < constraints["min_length"]:
+        raise ValueError(f"String should have at least {constraints['min_length']} characters")
+    if "max_length" in constraints and len(value) > constraints["max_length"]:
+        raise ValueError(f"String should have at most {constraints['max_length']} characters")
+    if compiled_pattern is not None and compiled_pattern.search(value) is None:
+        raise ValueError(f"String should match pattern {compiled_pattern.pattern!r}")
+
+
+def _check_list_bounds(
+    value: List[Any],
+    min_items: Optional[int],
+    max_items: Optional[int],
+    item_adapter: Optional[TypeAdapter[Any]],
+) -> List[Any]:
+    if min_items is not None and len(value) < min_items:
+        raise ValueError(f"List should have at least {min_items} items")
+    if max_items is not None and len(value) > max_items:
+        raise ValueError(f"List should have at most {max_items} items")
+    if item_adapter is not None:
+        return [item_adapter.validate_python(el) for el in value]
+    return value
+
+
+def _build_untyped_conditional_type(
+    prop_schema: Mapping[str, Any],
+    scalar_constraints: Dict[str, Any],
+    *,
+    metadata: MCPToolMetadata,
+    path: str,
+) -> Any:
+    """
+    Build a JSON-Schema-compliant conditional validator for schemas without an explicit ``type``.
+
+    Applies numeric bounds only to JSON numbers (non-bool int/float), string bounds/pattern
+    only to strings, array bounds/items only to lists, and object constraints only to dicts.
+    """
+    min_items = prop_schema.get("minItems")
+    max_items = prop_schema.get("maxItems")
+    for schema_key, val in (("minItems", min_items), ("maxItems", max_items)):
+        if val is not None and not _is_non_negative_int(val):
+            raise MCPToolConversionError(
+                f"MCP tool '{metadata.name}' schema at '{path}' has invalid '{schema_key}': {val!r}",
+                server_name=metadata.server_name,
+                tool_name=metadata.name,
+            )
+
+    item_adapter: Optional[TypeAdapter[Any]] = None
+    if "items" in prop_schema:
+        items_schema = prop_schema["items"]
+        if not isinstance(items_schema, Mapping):
+            raise MCPToolConversionError(
+                f"MCP tool '{metadata.name}' schema at '{path}.items' must be a mapping",
+                server_name=metadata.server_name,
+                tool_name=metadata.name,
+            )
+        item_type, item_kwargs = _build_field_type_and_constraints(items_schema, metadata=metadata, path=f"{path}[]")
+        item_kwargs.pop("description", None)
+        item_adapter = TypeAdapter(Annotated[item_type, Field(**item_kwargs)] if item_kwargs else item_type)
+
+    obj_model: Optional[Type[BaseModel]] = None
+    if any(k in prop_schema for k in ("properties", "required", "additionalProperties")):
+        obj_model = _build_object_model(
+            prop_schema,
+            metadata=metadata,
+            model_name=f"MCP_{_safe_identifier(metadata.server_name)}_{_safe_identifier(path)}_Obj",
+            base_cls=BaseModel,
+            path=path,
+            preserve_root_schema=False,
+        )
+
+    compiled_pattern = re.compile(scalar_constraints["pattern"]) if "pattern" in scalar_constraints else None
+
+    def _validate_untyped(value: Any) -> Any:
+        if _is_json_number(value):
+            _check_numeric_bounds(value, scalar_constraints)
+        elif isinstance(value, str):
+            _check_string_bounds(value, scalar_constraints, compiled_pattern)
+        elif isinstance(value, list):
+            return _check_list_bounds(value, min_items, max_items, item_adapter)
+        elif isinstance(value, dict) and obj_model is not None:
+            obj_model.model_validate(value)
+        return value
+
+    has_constraint = bool(
+        scalar_constraints or min_items is not None or max_items is not None or item_adapter or obj_model
+    )
+    return Annotated[Any, AfterValidator(_validate_untyped)] if has_constraint else Any
+
+
 def _build_single_type(
     json_type: str,
     prop_schema: Mapping[str, Any],
@@ -254,7 +406,7 @@ def _build_single_type(
     if json_type == "array":
         return _build_array_type(prop_schema, field_kwargs, metadata=metadata, path=path)
     if json_type == "object":
-        if "properties" in prop_schema or prop_schema.get("additionalProperties") is False:
+        if any(k in prop_schema for k in ("properties", "required")) or prop_schema.get("additionalProperties") is False:
             return _build_object_model(
                 prop_schema,
                 metadata=metadata,
@@ -274,7 +426,7 @@ def _build_single_type(
 def _build_union_type(
     json_types: List[Any],
     prop_schema: Mapping[str, Any],
-    field_kwargs: Dict[str, Any],
+    scalar_constraints: Dict[str, Any],
     *,
     metadata: MCPToolMetadata,
     path: str,
@@ -293,9 +445,19 @@ def _build_union_type(
                 server_name=metadata.server_name,
                 tool_name=metadata.name,
             )
-        member_types.append(
-            _build_single_type(t, prop_schema, field_kwargs, metadata=metadata, path=path)
-        )
+        local_kwargs: Dict[str, Any] = {}
+        member = _build_single_type(t, prop_schema, local_kwargs, metadata=metadata, path=path)
+        if t in ("integer", "number"):
+            num_kw = {k: v for k, v in scalar_constraints.items() if k in ("ge", "le", "gt", "lt")}
+            if num_kw:
+                member = Annotated[member, Field(**num_kw)]
+        elif t == "string":
+            str_kw = {k: v for k, v in scalar_constraints.items() if k in ("min_length", "max_length", "pattern")}
+            if str_kw:
+                member = Annotated[member, Field(**str_kw)]
+        elif t == "array" and local_kwargs:
+            member = Annotated[member, Field(**local_kwargs)]
+        member_types.append(member)
     return Union[tuple(member_types)]  # type: ignore[valid-type]
 
 
@@ -316,25 +478,38 @@ def _build_field_type_and_constraints(
     if isinstance(description, str):
         field_kwargs["description"] = description
 
-    literal_type = _build_const_or_enum_type(prop_schema, metadata=metadata, path=path)
-    if literal_type is not None:
-        return literal_type, field_kwargs
-
-    _apply_scalar_constraints(prop_schema, field_kwargs, metadata=metadata, path=path)
+    scalar_constraints = _validate_and_extract_scalar_constraints(prop_schema, metadata=metadata, path=path)
     json_type = prop_schema.get("type")
 
-    if isinstance(json_type, list):
-        return _build_union_type(json_type, prop_schema, field_kwargs, metadata=metadata, path=path), field_kwargs
     if json_type is None:
-        return Any, field_kwargs
-    if isinstance(json_type, str):
-        return _build_single_type(json_type, prop_schema, field_kwargs, metadata=metadata, path=path), field_kwargs
+        base_type = _build_untyped_conditional_type(prop_schema, scalar_constraints, metadata=metadata, path=path)
+    elif isinstance(json_type, list):
+        base_type = _build_union_type(json_type, prop_schema, scalar_constraints, metadata=metadata, path=path)
+    elif isinstance(json_type, str):
+        base_type = _build_single_type(json_type, prop_schema, field_kwargs, metadata=metadata, path=path)
+        if json_type in ("integer", "number"):
+            for k in ("ge", "le", "gt", "lt"):
+                if k in scalar_constraints:
+                    field_kwargs[k] = scalar_constraints[k]
+        elif json_type == "string":
+            for k in ("min_length", "max_length", "pattern"):
+                if k in scalar_constraints:
+                    field_kwargs[k] = scalar_constraints[k]
+    else:
+        raise MCPToolConversionError(
+            f"MCP tool '{metadata.name}' schema at '{path}' has unsupported type {json_type!r}",
+            server_name=metadata.server_name,
+            tool_name=metadata.name,
+        )
 
-    raise MCPToolConversionError(
-        f"MCP tool '{metadata.name}' schema at '{path}' has unsupported type {json_type!r}",
-        server_name=metadata.server_name,
-        tool_name=metadata.name,
-    )
+    # Compose enum/const ON TOP of base_type + constraints so values must satisfy the entire schema
+    constraint_kw = {k: v for k, v in field_kwargs.items() if k != "description"}
+    if ("const" in prop_schema or "enum" in prop_schema) and constraint_kw:
+        base_type = Annotated[base_type, Field(**constraint_kw)]
+        field_kwargs = {"description": field_kwargs["description"]} if "description" in field_kwargs else {}
+
+    final_type = _attach_const_or_enum_validators(base_type, prop_schema, metadata=metadata, path=path)
+    return final_type, field_kwargs
 
 
 def _validate_declared_default(
@@ -350,12 +525,70 @@ def _validate_declared_default(
     annotated = Annotated[py_type, Field(**constraint_kwargs)] if constraint_kwargs else py_type
     try:
         return TypeAdapter(annotated).validate_python(default_val)
-    except PydanticValidationError as exc:
+    except Exception as exc:
         raise MCPToolConversionError(
             f"MCP tool '{metadata.name}' schema at '{path}' has invalid default value {default_val!r}: {exc}",
             server_name=metadata.server_name,
             tool_name=metadata.name,
         ) from exc
+
+
+def _parse_required_fields(
+    schema: Mapping[str, Any],
+    *,
+    metadata: MCPToolMetadata,
+    path: str,
+) -> Tuple[str, ...]:
+    required_raw = schema.get("required", ())
+    if not isinstance(required_raw, (list, tuple)):
+        raise MCPToolConversionError(
+            f"MCP tool '{metadata.name}' schema at '{path}' has non-list 'required'",
+            server_name=metadata.server_name,
+            tool_name=metadata.name,
+        )
+    deduped: List[str] = []
+    for entry in required_raw:
+        if not isinstance(entry, str) or not entry:
+            raise MCPToolConversionError(
+                f"MCP tool '{metadata.name}' schema at '{path}' has invalid 'required' entry {entry!r}",
+                server_name=metadata.server_name,
+                tool_name=metadata.name,
+            )
+        if entry not in deduped:
+            deduped.append(entry)
+    return tuple(deduped)
+
+
+def _build_object_field_definitions(
+    properties: Mapping[str, Any],
+    required_fields: set[str],
+    *,
+    metadata: MCPToolMetadata,
+    path: str,
+) -> Dict[str, Any]:
+    field_definitions: Dict[str, Any] = {}
+    for field_name, prop_schema in properties.items():
+        if not isinstance(prop_schema, Mapping):
+            raise MCPToolConversionError(
+                f"MCP tool '{metadata.name}' property '{path}.{field_name}' schema must be a mapping",
+                server_name=metadata.server_name,
+                tool_name=metadata.name,
+            )
+        field_path = f"{path}.{field_name}"
+        py_type, field_kwargs = _build_field_type_and_constraints(prop_schema, metadata=metadata, path=field_path)
+        if "default" in prop_schema:
+            validated_default = _validate_declared_default(
+                py_type, field_kwargs, prop_schema["default"], metadata=metadata, path=field_path
+            )
+            default_spec = Field(..., **field_kwargs) if field_name in required_fields else Field(
+                default=copy.deepcopy(validated_default), **field_kwargs
+            )
+            field_definitions[field_name] = (py_type, default_spec)
+        elif field_name in required_fields:
+            field_definitions[field_name] = (py_type, Field(..., **field_kwargs))
+        else:
+            field_definitions[field_name] = (py_type, Field(default=_UNSET, **field_kwargs))
+    return field_definitions
 
 
 def _build_object_model(
@@ -386,69 +619,58 @@ def _build_object_model(
             tool_name=metadata.name,
         )
 
-    required_raw = schema.get("required", ())
-    if not isinstance(required_raw, (list, tuple)):
+    required_tuple = _parse_required_fields(schema, metadata=metadata, path=path)
+    required_fields = set(required_tuple)
+    missing_from_properties = tuple(req for req in required_tuple if req not in properties)
+
+    if missing_from_properties and additional_props is False:
         raise MCPToolConversionError(
-            f"MCP tool '{metadata.name}' schema at '{path}' has non-list 'required'",
+            f"MCP tool '{metadata.name}' schema at '{path}' is contradictory: required properties "
+            f"{list(missing_from_properties)} are absent from 'properties' while additionalProperties is false",
             server_name=metadata.server_name,
             tool_name=metadata.name,
         )
-    required_fields = set(required_raw)
-    field_definitions: Dict[str, Any] = {}
 
-    for field_name, prop_schema in properties.items():
-        if not isinstance(prop_schema, Mapping):
-            raise MCPToolConversionError(
-                f"MCP tool '{metadata.name}' property '{path}.{field_name}' schema must be a mapping",
-                server_name=metadata.server_name,
-                tool_name=metadata.name,
-            )
-        field_path = f"{path}.{field_name}"
-        py_type, field_kwargs = _build_field_type_and_constraints(
-            prop_schema,
-            metadata=metadata,
-            path=field_path,
-        )
-        if "default" in prop_schema:
-            validated_default = _validate_declared_default(
-                py_type,
-                field_kwargs,
-                prop_schema["default"],
-                metadata=metadata,
-                path=field_path,
-            )
-            if field_name in required_fields:
-                field_definitions[field_name] = (py_type, Field(..., **field_kwargs))
-            else:
-                field_definitions[field_name] = (
-                    py_type,
-                    Field(default=copy.deepcopy(validated_default), **field_kwargs),
-                )
-        elif field_name in required_fields:
-            field_definitions[field_name] = (py_type, Field(..., **field_kwargs))
-        else:
-            # Optional non-nullable property: omitted -> _UNSET (excluded via exclude_unset=True),
-            # explicit None -> validated strictly against py_type (rejected unless null is allowed).
-            field_definitions[field_name] = (py_type, Field(default=_UNSET, **field_kwargs))
+    field_definitions = _build_object_field_definitions(
+        properties,
+        required_fields,
+        metadata=metadata,
+        path=path,
+    )
 
     extra_policy = "forbid" if additional_props is False else "allow"
     original_schema = copy.deepcopy(dict(schema))
 
+    class _ObjectBase(base_cls):  # type: ignore[valid-type, misc]
+        model_config = ConfigDict(extra=extra_policy, strict=True)
+
+        @model_validator(mode="after")
+        def _enforce_extra_required(self) -> "_ObjectBase":
+            if missing_from_properties:
+                extras = self.model_extra or {}
+                for req_name in missing_from_properties:
+                    if req_name not in extras:
+                        raise ValueError(f"Missing required property '{req_name}'")
+            return self
+
     if preserve_root_schema:
 
-        class _ObjectBase(base_cls):  # type: ignore[valid-type, misc]
-            model_config = ConfigDict(extra=extra_policy, strict=True)
+        @classmethod  # type: ignore[misc]
+        def _preserved_json_schema(cls, *args, **kwargs):
+            return copy.deepcopy(original_schema)
 
-            @classmethod
-            def model_json_schema(cls, *args, **kwargs):
-                return copy.deepcopy(original_schema)
+        _ObjectBase.model_json_schema = _preserved_json_schema  # type: ignore[assignment]
 
-    else:
-
-        class _ObjectBase(base_cls):  # type: ignore[valid-type, misc]
-            model_config = ConfigDict(extra=extra_policy, strict=True)
-
-    return create_model(model_name, __base__=_ObjectBase, **field_definitions)
+    try:
+        return create_model(model_name, __base__=_ObjectBase, **field_definitions)
+    except MCPToolConversionError:
+        raise
+    except Exception as exc:
+        raise MCPToolConversionError(
+            f"Failed to compile input model for MCP tool '{metadata.name}' at '{path}': {exc}",
+            server_name=metadata.server_name,
+            tool_name=metadata.name,
+        ) from exc
 
 
 def _build_input_model_from_schema(metadata: MCPToolMetadata) -> Type[SimpleInputModel]:
@@ -470,8 +692,69 @@ def _build_input_model_from_schema(metadata: MCPToolMetadata) -> Type[SimpleInpu
     )
 
 
+def _is_valid_base64(value: Any) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        base64.b64decode(value, validate=True)
+        return True
+    except Exception:
+        return False
+
+
+def _convert_single_raw_item(item: Mapping[str, Any]) -> Content:
+    """Convert one normalized MCP content item into a SimpleTool Content model without dropping data."""
+    item_type = item.get("type")
+    mime_type = item.get("mime_type") or item.get("mimeType")
+
+    if item_type == "text" and isinstance(item.get("text"), str):
+        return TextContent(text=item["text"])
+
+    if item_type == "image":
+        data = item.get("data")
+        if _is_valid_base64(data):
+            return ImageContent(image=data, mime_type=mime_type if isinstance(mime_type, str) else None)
+        return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
+
+    if item_type == "resource_link" and isinstance(item.get("uri"), str):
+        uri = item["uri"]
+        name = item.get("name") if isinstance(item.get("name"), str) and item.get("name") else uri
+        desc = item.get("description") if isinstance(item.get("description"), str) else None
+        return ResourceContent(
+            uri=uri,
+            name=name,
+            description=desc,
+            mime_type=mime_type if isinstance(mime_type, str) else None,
+        )
+
+    if item_type == "resource" and isinstance(item.get("resource"), Mapping):
+        res = item["resource"]
+        res_uri = res.get("uri")
+        res_mime = res.get("mime_type") or res.get("mimeType")
+        if _is_valid_base64(res.get("blob")):
+            return FileContent(
+                file=res["blob"],
+                mime_type=res_mime if isinstance(res_mime, str) else None,
+                file_name=res_uri if isinstance(res_uri, str) else None,
+            )
+        if isinstance(res.get("text"), str):
+            extra = {"mcp_resource_uri": res_uri} if isinstance(res_uri, str) else {}
+            return TextContent(text=res["text"], **extra)
+        if isinstance(res_uri, str):
+            return ResourceContent(
+                uri=res_uri,
+                name=res_uri,
+                mime_type=res_mime if isinstance(res_mime, str) else None,
+            )
+
+    return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
+
+
 def _convert_mcp_result_to_content(result: MCPToolResult) -> List[Content]:
-    """Convert normalized MCPToolResult into SimpleTool Content objects without losing errors or structure."""
+    """
+    Convert normalized MCPToolResult into SimpleTool Content objects while preserving
+    ordering, text, image, resource/file, structured content, errors, and raw metadata.
+    """
     if result.is_error:
         error_text = "\n".join(result.text_items) if result.text_items else f"MCP tool '{result.tool_name}' returned an error"
         error_data: Dict[str, Any] = {
@@ -485,14 +768,20 @@ def _convert_mcp_result_to_content(result: MCPToolResult) -> List[Content]:
         return [ErrorContent(code=500, error=error_text, data=error_data)]
 
     contents: List[Content] = []
-    for text in result.text_items:
-        contents.append(TextContent(text=text))
+    if result.raw_items:
+        for item in result.raw_items:
+            contents.append(_convert_single_raw_item(item))
+    elif result.text_items:
+        for text in result.text_items:
+            contents.append(TextContent(text=text))
 
     if result.structured_content is not None:
-        contents.append(TextContent(text=json.dumps(result.structured_content, ensure_ascii=False)))
-
-    if not contents and result.raw_items:
-        contents.append(TextContent(text=json.dumps(list(result.raw_items), ensure_ascii=False)))
+        contents.append(
+            TextContent(
+                text=json.dumps(result.structured_content, ensure_ascii=False),
+                mcp_structured_content=copy.deepcopy(result.structured_content),
+            )
+        )
 
     if not contents:
         contents.append(TextContent(text=""))
