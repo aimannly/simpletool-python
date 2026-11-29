@@ -9,7 +9,6 @@ on:
       PYPI_TOKEN:
         required: false
 
-
 permissions:
   contents: read
 
@@ -22,28 +21,29 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      id-token: write
-    
+      contents: read
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.x"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements-dev.txt
-        
+          python -m pip install -r requirements-dev.txt
+
       - name: Build package
         run: |
           python -m pip install build
           python -m build
 
       - name: Upload distributions
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-dists
           path: dist/
@@ -53,6 +53,7 @@ jobs:
 
     needs:
       - release-build
+
     permissions:
       # IMPORTANT: this permission is mandatory for trusted publishing
       id-token: write
@@ -65,7 +66,7 @@ jobs:
 
     steps:
       - name: Retrieve release distributions
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: release-dists
           path: dist/

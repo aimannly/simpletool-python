@@ -4,6 +4,7 @@ Pytest tests for simpletool.models module.
 import pytest
 from pydantic import BaseModel, Field
 from simpletool.models import SimpleInputModel, SimpleToolModel
+from simpletool.schema import NoTitleDescriptionJsonSchema
 
 
 class _TestInputModel(SimpleInputModel):
@@ -29,16 +30,23 @@ class _TestInputModel(SimpleInputModel):
 
 
 def test_simple_input_model_json_schema():
-    """Test JSON schema generation without titles and descriptions."""
+    """Test JSON schema generation removes titles while preserving field descriptions."""
     schema = _TestInputModel.model_json_schema()
 
     # Assert no top-level title or description
     assert 'title' not in schema
     assert 'description' not in schema
 
-    # Assert no property-level titles or descriptions
+    # Assert no property-level titles, while property descriptions are preserved
     assert 'properties' in schema
+    assert schema['properties']['test_field']['description'] == "A test field"
+    assert schema['properties']['camel_case_field']['description'] == "A camel case field"
     for prop in schema['properties'].values():
+        assert 'title' not in prop
+
+    # Explicit NoTitleDescriptionJsonSchema still removes descriptions when requested
+    stripped_schema = _TestInputModel.model_json_schema(schema_generator=NoTitleDescriptionJsonSchema)
+    for prop in stripped_schema['properties'].values():
         assert 'title' not in prop
         assert 'description' not in prop
 

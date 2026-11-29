@@ -1,15 +1,15 @@
 import gc
+import inspect
 import json
 import logging
 import os
-import psutil
 import random
 import sys
+import warnings
 from abc import ABC, abstractmethod
-from collections.abc import Sequence as ABCSequence
+from collections.abc import Mapping, Sequence as ABCSequence
 from contextlib import AsyncExitStack
 from functools import wraps
-from pathlib import Path
 from typing import get_args, get_origin
 from typing import List, Dict, Any, Union, Type, Literal, ClassVar, Sequence, Tuple, TypeVar, Optional, Callable
 from typing import AnyStr, Awaitable, Coroutine, TypeAlias   # noqa: F401, F403
@@ -19,8 +19,10 @@ from weakref import WeakMethod, ref, WeakSet
 import asyncio as _asyncio
 
 # Third-party imports
+import psutil
 from pydantic import BaseModel
 from pydantic import Field  # noqa: F401
+from pydantic import ValidationError as PydanticValidationError
 from pydantic.fields import FieldInfo
 
 # Local imports
@@ -62,18 +64,33 @@ def get_valid_content_types() -> Tuple[Type, ...]:
     return get_args(ContentType)
 
 
+def _validate_output_items(result: Any) -> ResponseType:
+    """Validate that a tool result is a list or tuple of valid ContentType items."""
+    if not isinstance(result, (list, tuple)):
+        raise ValidationError("output", "Tool output must be a list or tuple")
+
+    valid_types = get_valid_content_types()
+    for item in result:
+        if not any(isinstance(item, t) for t in valid_types):
+            raise ValidationError(
+                "output_type",
+                f"Invalid output type: {type(item)}. Expected one of {[t.__name__ for t in valid_types]}"
+            )
+    return result
+
+
 def validate_tool_output(func):
+    if getattr(func, "_validates_output", False):
+        return func
+
     @wraps(func)
     async def wrapper(*args: Any, **kwargs: Any) -> ResponseType:
-        result = await func(*args, **kwargs)
-        if not isinstance(result, (list, tuple)):
-            raise ValidationError("output", "Tool output must be a list or tuple")
+        result = func(*args, **kwargs)
+        if inspect.isawaitable(result):
+            result = await result
+        return _validate_output_items(result)
 
-        valid_types = get_valid_content_types()
-        for item in result:
-            if not any(isinstance(item, t) for t in valid_types):
-                raise ValidationError("output_type", f"Invalid output type: {type(item)}. Expected one of {[t.__name__ for t in valid_types]}")
-        return result
+    wrapper._validates_output = True  # type: ignore[attr-defined]
     return wrapper
 
 
@@ -94,7 +111,7 @@ def set_timeout(seconds):
 
 
 class SimpleTool(ABC):
-    """Base class for all simple tools."""
+    """Base class for all simple async tools."""
     # Default timeout - 60 seconds
     DEFAULT_TIMEOUT = 60
 
@@ -167,7 +184,7 @@ class SimpleTool(ABC):
         return_type = run_method.__annotations__['return']
         origin = get_origin(return_type)
 
-        if origin not in (list, tuple, Sequence, ABCSequence):
+        if origin not in (list, tuple, Sequence, ABCSequence) and return_type not in (list, tuple, Sequence, ABCSequence):
             raise ValidationError(
                 "run_return_type",
                 f"Method 'run' in {cls.__name__} must return List or Sequence. Got {return_type}"
@@ -177,20 +194,15 @@ class SimpleTool(ABC):
 
         # Generate output schema from output model if available
         if instance.output_model is not None:
-            # Get inner type(s) from Sequence/List
-            if not hasattr(instance.output_model, '__origin__'):
-                inner_types = []  # Invalid type annotation
+            type_args = get_args(instance.output_model)
+            if not type_args:
+                inner_types = []
             else:
-                inner_type = get_args(instance.output_model)[0]  # Get the type inside Sequence/List
+                inner_type = type_args[0]  # Get the type inside Sequence/List
                 # Extract types from Union or UnionType
-                if hasattr(inner_type, '__origin__') and inner_type.__origin__ is Union:
-                    # Handle typing.Union
-                    inner_types = get_args(inner_type)
-                elif str(type(inner_type)) == "<class 'types.UnionType'>":
-                    # Handle | operator (UnionType)
+                if get_origin(inner_type) is Union or str(type(inner_type)) == "<class 'types.UnionType'>":
                     inner_types = list(get_args(inner_type))
                 else:
-                    # Single type
                     inner_types = [inner_type]
 
             # Filter only types that have model_json_schema
@@ -218,7 +230,8 @@ class SimpleTool(ABC):
         Args:
             timeout (float, optional): Custom timeout value in seconds. If not provided, uses DEFAULT_TIMEOUT.
         """
-        pass
+        if timeout is not None:
+            self._timeout = timeout
 
     async def __call__(self, arguments: Dict[str, Any]) -> ResponseType:
         """
@@ -239,7 +252,7 @@ class SimpleTool(ABC):
             try:
                 # Validate arguments
                 validated_arguments = self.input_model.model_validate(arguments)
-            except ValidationError as e:
+            except (PydanticValidationError, ValidationError) as e:
                 return [ErrorContent(
                     code=400,  # Bad Request
                     error=f"Input validation error: {e}",
@@ -248,20 +261,20 @@ class SimpleTool(ABC):
 
             # Execute with timeout if needed
             try:
-                if self._timeout > 0:
-                    result = await _asyncio.wait_for(
-                        self.run(validated_arguments),
-                        timeout=self._timeout
-                    )
+                coro = self.run(validated_arguments)
+                if inspect.isawaitable(coro):
+                    if self._timeout > 0:
+                        raw_result = await _asyncio.wait_for(coro, timeout=self._timeout)
+                    else:
+                        raw_result = await coro
                 else:
-                    result = await self.run(validated_arguments)
+                    raw_result = coro
+
+                result = _validate_output_items(raw_result)
 
                 # Auto-track results
-                if isinstance(result, (list, tuple)):
-                    for item in result:
-                        self._auto_track_large_object(item)
-                else:
-                    self._auto_track_large_object(result)
+                for item in result:
+                    self._auto_track_large_object(item)
 
                 return result
 
@@ -271,18 +284,26 @@ class SimpleTool(ABC):
                     error=f"Tool execution timed out after {self._timeout} seconds",
                     data={"timeout": self._timeout}
                 )]
-
-            # Check memory pressure after execution
-            await self._release_memory_under_pressure()
-
-            # Monitor memory after execution
-            self._monitor_memory()
+            except ValidationError as e:
+                return [ErrorContent(
+                    code=500,  # Internal Server Error
+                    error=f"Output validation error: {e}",
+                    data={"validation_error": str(e)}
+                )]
+            except Exception as e:
+                return [ErrorContent(
+                    code=500,  # Internal Server Error
+                    error=f"Tool execution error: {str(e)}",
+                    data={"error": str(e)}
+                )]
 
         except Exception as e:
             logging.error("Error during tool execution: %s", e)
             raise
         finally:
-            # Clean callbacks after each run
+            # Post-execution memory checks and callback cleanup
+            await self._release_memory_under_pressure()
+            self._monitor_memory()
             self._clean_callbacks()
 
     @abstractmethod
@@ -320,25 +341,46 @@ class SimpleTool(ABC):
     async def _register_resource(self, resource: Any) -> None:
         """
         Register a resource for automatic cleanup.
-        Resources will be cleaned up in reverse order of registration.
+        Resources will be cleaned up in reverse order of registration (LIFO) without double-closing.
 
         Args:
-            resource: The resource to register. Must have close() or __aclose__() method.
+            resource: The resource to register. Supports async/sync context managers,
+                __aclose__(), aclose(), and close() methods.
         """
-        if not resource:
+        if resource is None:
             return
 
-        if not (hasattr(resource, 'close') or hasattr(resource, '__aclose__')):
-            logging.warning("Resource %s has no close or __aclose__ method", resource)
+        is_async_cm = hasattr(resource, '__aenter__') and hasattr(resource, '__aexit__')
+        has_aclose = hasattr(resource, '__aclose__') or hasattr(resource, 'aclose')
+        is_sync_cm = hasattr(resource, '__enter__') and hasattr(resource, '__exit__')
+        has_close = hasattr(resource, 'close')
+
+        if not (is_async_cm or has_aclose or is_sync_cm or has_close):
+            logging.warning("Resource %s has no close, aclose, __aclose__, or context manager protocol", resource)
             return
+
+        if any(r is resource for r in self._resources):
+            return
+
+        if is_async_cm:
+            await self._exit_stack.enter_async_context(resource)
+        elif has_aclose:
+            self._exit_stack.push_async_callback(self._close_resource, resource)
+        elif is_sync_cm:
+            self._exit_stack.enter_context(resource)
+        else:
+            self._exit_stack.callback(self._close_sync_resource, resource)
 
         self._resources.append(resource)
-        if hasattr(resource, '__aclose__'):
-            await self._exit_stack.enter_async_context(resource)
-        else:
-            self._exit_stack.push(resource)
-
         logging.debug("Registered resource: %s", resource)
+
+    def _close_sync_resource(self, resource: Any) -> None:
+        """Safely close a single synchronous resource."""
+        try:
+            if hasattr(resource, 'close'):
+                resource.close()
+        except Exception as e:
+            logging.error("Error closing resource %s: %s", resource, e)
 
     async def _close_resource(self, resource: Any) -> None:
         """
@@ -349,30 +391,32 @@ class SimpleTool(ABC):
         """
         try:
             if hasattr(resource, '__aclose__'):
-                await resource.__aclose__()
+                res = resource.__aclose__()
+                if inspect.isawaitable(res):
+                    await res
+            elif hasattr(resource, 'aclose'):
+                res = resource.aclose()
+                if inspect.isawaitable(res):
+                    await res
             elif hasattr(resource, 'close'):
-                resource.close()
+                res = resource.close()
+                if inspect.isawaitable(res):
+                    await res
         except Exception as e:
             logging.error("Error closing resource %s: %s", resource, e)
 
     async def _close_all_resources(self) -> None:
         """
-        Close all registered resources in reverse order.
+        Close all registered resources in reverse order (LIFO) without double-closing.
         Ensures all resources are attempted to be closed even if some fail.
         """
-        errors = []
-
-        # Close resources in reverse order (LIFO)
-        while self._resources:
-            resource = self._resources.pop()
-            try:
-                await self._close_resource(resource)
-            except Exception as e:
-                errors.append(e)
-                logging.error("Error during resource cleanup: %s", e)
-
-        if errors:
-            logging.error("Encountered %d errors during resource cleanup", len(errors))
+        try:
+            await self._exit_stack.aclose()
+        except Exception as e:
+            logging.error("Error during resource cleanup: %s", e)
+        finally:
+            self._resources.clear()
+            self._exit_stack = AsyncExitStack()
 
     async def __aenter__(self):
         """
@@ -397,31 +441,34 @@ class SimpleTool(ABC):
         Returns:
             bool: False to propagate exceptions, True to suppress them
         """
+        exit_error = None
         try:
-            # First, run explicit cleanup
-            await self.cleanup()
+            # Close registered resources in LIFO order via AsyncExitStack (single close)
+            try:
+                await self._exit_stack.__aexit__(exc_type, exc_val, exc_tb)
+            except Exception as e:
+                exit_error = e
+                logging.error("Error closing resources in __aexit__: %s", e)
 
-            # Then close all resources in reverse order
-            await self._close_all_resources()
+            # Run explicit memory/callback cleanup (preserving reusable metadata)
+            try:
+                await self.cleanup()
+            except Exception as e:
+                if exit_error is None:
+                    exit_error = e
+                logging.error("Error during cleanup in __aexit__: %s", e)
 
-            # Finally, exit the AsyncExitStack
-            await self._exit_stack.__aexit__(exc_type, exc_val, exc_tb)
-
-        except Exception as e:
-            logging.error("Error during __aexit__: %s", e)
-            # Re-raise the original exception if there was one
-            if exc_type is not None:
-                return False
-            raise
+            if exit_error is not None and exc_type is None:
+                raise exit_error
         finally:
-            # Clear resource list
             self._resources.clear()
+            self._exit_stack = AsyncExitStack()
 
-        # Don't suppress exceptions
+        # Don't suppress exceptions (including CancelledError)
         return False
 
     async def cleanup(self) -> None:
-        """Explicit cleanup of resources and memory"""
+        """Explicit cleanup of transient resources, caches, callbacks, and memory."""
         try:
             # First try to release memory under pressure
             await self._release_memory_under_pressure()
@@ -429,14 +476,8 @@ class SimpleTool(ABC):
             # Clean callbacks first
             self._clean_callbacks()
 
-            # Clear any large data structures
-            if hasattr(self, 'input_schema') and isinstance(self.input_schema, dict):
-                self.input_schema.clear()
-            if hasattr(self, 'output_schema') and isinstance(self.output_schema, dict):
-                self.output_schema.clear()
-
-            # Clear any cached properties
-            cached_attrs = [attr for attr in self.__dict__ if attr.startswith('_cached_')]
+            # Clear any cached properties (preserve reusable tool metadata like input_schema/output_schema)
+            cached_attrs = [attr for attr in list(self.__dict__) if attr.startswith('_cached_')]
             for attr in cached_attrs:
                 delattr(self, attr)
 
@@ -490,12 +531,15 @@ class SimpleTool(ABC):
     def __str__(self) -> str:
         """Return a one-line JSON string representation of the tool."""
         sorted_input_schema = self._sort_input_schema(self.input_schema)
-        return json.dumps({
-            "name": str(self.name),
-            "description": str(self.description),
-            "input_schema": sorted_input_schema,
-            "output_schema": self.output_schema
-        }).encode("utf-8").decode("unicode_escape")
+        return json.dumps(
+            {
+                "name": str(self.name),
+                "description": str(self.description),
+                "input_schema": sorted_input_schema,
+                "output_schema": self.output_schema
+            },
+            ensure_ascii=False,
+        )
 
     def __repr__(self):
         # Create a SimpleToolResponseModel internally
@@ -584,66 +628,61 @@ class SimpleTool(ABC):
         return {
             "name": self.name,
             "description": str(self.description),
-            "input_schema": sorted_input_schema
+            "input_schema": sorted_input_schema,
+            "output_schema": self.output_schema,
         }
 
     def __init_subclass__(cls, **kwargs):
-        # modify the __init__ method to always call super()
-        original_init = cls.__init__
-
-        def modified_init(self, *args, **kwargs):
-            super(cls, self).__init__()  # Force super() call
-            original_init(self, *args, **kwargs)
-        cls.__init__ = modified_init
         super().__init_subclass__(**kwargs)
 
         # Validate 'name' - check if 'name' is a FieldInfo and extract its value
-        if isinstance(cls.name, FieldInfo):
-            name = cls.name.default
+        raw_name = getattr(cls, 'name', None)
+        if isinstance(raw_name, FieldInfo):
+            name = raw_name.default
         else:
-            name = cls.name
+            name = raw_name
 
         # Ensure name is defined and is a non-empty string
-        if not name or not isinstance(name, str):
+        if not name or not isinstance(name, str) or not name.strip():
             raise ValidationError("name", f"Subclass {cls.__name__} must define a non-empty 'name' string attribute")
 
-        # Validate 'description'
-        # Check if 'description' is a FieldInfo and extract its value
-        if isinstance(cls.description, FieldInfo):
-            description = cls.description.default
+        # Validate 'description' - check if 'description' is a FieldInfo and extract its value
+        raw_description = getattr(cls, 'description', None)
+        if isinstance(raw_description, FieldInfo):
+            description = raw_description.default
         else:
-            description = cls.description
+            description = raw_description
 
-        if description is not None and (not isinstance(description, str) or not description.strip()):
+        if not description or not isinstance(description, str) or not description.strip():
             raise ValidationError("description", f"Subclass {cls.__name__} must define a non-empty 'description' string attribute")
 
         # Validate input_model is defined and is a subclass of SimpleInputModel
-        if not hasattr(cls, 'input_model') or not issubclass(cls.input_model, SimpleInputModel):
+        raw_input_model = getattr(cls, 'input_model', None)
+        if not isinstance(raw_input_model, type) or not issubclass(raw_input_model, SimpleInputModel):
             raise ValidationError("input_model", f"Subclass {cls.__name__} must define a class-level 'input_model' as a subclass of SimpleInputModel")
 
         # Prevent manual input_schema definition
         if hasattr(cls, 'input_schema'):
             raise ValidationError("input_schema", f"Subclass {cls.__name__} cannot manually define 'input_schema'. It will be automatically generated from 'input_model'.")
 
-    def __reduce__(self):
-        """Make SimpleTool picklable by only serializing essential attributes."""
-        # Get module name from the module path
-        module = sys.modules.get(self.__class__.__module__)
-        module_file = getattr(module, '__file__', None) if module else None
-        if module_file and isinstance(module_file, str):
-            # Use the actual module file name without .py extension
-            module_name = Path(module_file).stem
-            self.__class__.__module__ = module_name
-        else:
-            # Fallback to tool name only if we really have to
-            self.__class__.__module__ = self.name
+        # Ensure custom run() implementations cannot bypass output validation
+        if 'run' in cls.__dict__:
+            run_attr = cls.__dict__['run']
+            if isinstance(run_attr, staticmethod):
+                raw_fn = run_attr.__func__
+                if not getattr(raw_fn, '_validates_output', False) and not getattr(raw_fn, '__isabstractmethod__', False):
+                    cls.run = staticmethod(validate_tool_output(raw_fn))
+            elif callable(run_attr):
+                if not getattr(run_attr, '_validates_output', False) and not getattr(run_attr, '__isabstractmethod__', False):
+                    cls.run = validate_tool_output(run_attr)
 
+    def __reduce__(self):
+        """Make SimpleTool picklable without mutating global class metadata."""
         return (self.__class__, (), {
-            'name': self.name,
-            'description': self.description,
             'input_schema': getattr(self, 'input_schema', None),
             'output_schema': getattr(self, 'output_schema', None),
-            '_timeout': getattr(self, '_timeout', self.DEFAULT_TIMEOUT)
+            '_memory_limit': getattr(self, '_memory_limit', self.DEFAULT_MEMORY_LIMIT),
+            '_timeout': getattr(self, '_timeout', self.DEFAULT_TIMEOUT),
         })
 
     def __setstate__(self, state):
@@ -660,30 +699,68 @@ class SimpleTool(ABC):
             return api_keys[0] if len(api_keys) == 1 else random.choice(api_keys)
         return env_value  # return original value if not an API key
 
-    def get_env(self, arguments: dict, prefix: Union[str, List[str], None] = None) -> Dict[str, str]:
-        """Check if arguments contains `env` and merge them with os.environ"""
-        envs = {}
+    def get_env(
+        self,
+        arguments: Union[Dict[str, Any], SimpleInputModel, None] = None,
+        prefix: Union[str, Sequence[str], None] = None,
+        *,
+        allowed_keys: Optional[Sequence[str]] = None,
+        include_os_environ: Optional[bool] = None,
+    ) -> Dict[str, str]:
+        """
+        Retrieve environment variables merged from os.environ and arguments['env'].
 
-        # 1) lets take os env first
-        for key, value in os.environ.items():
-            envs[key] = value
+        To avoid exposing sensitive process environment variables, pass ``prefix``,
+        ``allowed_keys``, or ``include_os_environ=False``. Calling ``get_env()`` without
+        any filter or explicit ``include_os_environ`` is deprecated.
+        """
+        prefixes: Optional[List[str]] = None
+        if isinstance(prefix, str):
+            prefixes = [prefix] if prefix else []
+        elif isinstance(prefix, ABCSequence):
+            prefixes = [p for p in prefix if isinstance(p, str) and p]
 
-        # 2) lets take arguments `env` and override os env
-        if isinstance(arguments.get('env', None), dict):
-            for key, value in arguments['env'].items():
-                envs[key] = str(value)
+        allowed_set = set(allowed_keys) if allowed_keys is not None else None
+        has_filter = bool(prefixes) or allowed_set is not None
 
-        # 3) Placeholder
+        if include_os_environ is None:
+            if not has_filter:
+                warnings.warn(
+                    "Calling get_env() without 'prefix', 'allowed_keys', or explicit "
+                    "'include_os_environ' exposes all process environment variables and is "
+                    "deprecated. Pass 'prefix', 'allowed_keys', or 'include_os_environ=False'.",
+                    DeprecationWarning,
+                    stacklevel=2,
+                )
+            read_os_env = True
+        else:
+            read_os_env = bool(include_os_environ)
 
-        # 4) lets keep only those envs with prefixes
-        if prefix is None:
-            pass
-        elif isinstance(prefix, str):
-            envs = {k: v for k, v in envs.items() if k.startswith(prefix)}
-        elif isinstance(prefix, list):
-            envs = {k: v for k, v in envs.items() if any(k.startswith(pre) for pre in prefix)}
+        envs: Dict[str, str] = {}
 
-        # 5) lets replace API_KEYS with random selected one if it is a list of multiple keys
+        # 1) Read process environment variables only when allowed
+        if read_os_env:
+            for key, value in os.environ.items():
+                envs[key] = value
+
+        # 2) Read explicit env overrides from arguments (dict or SimpleInputModel)
+        arg_env: Any = None
+        if isinstance(arguments, Mapping):
+            arg_env = arguments.get('env')
+        elif arguments is not None:
+            arg_env = getattr(arguments, 'env', None)
+
+        if isinstance(arg_env, Mapping):
+            for key, value in arg_env.items():
+                envs[str(key)] = str(value)
+
+        # 3) Apply explicit prefix and allowlist filters
+        if prefixes is not None:
+            envs = {k: v for k, v in envs.items() if any(k.startswith(pre) for pre in prefixes)}
+        if allowed_set is not None:
+            envs = {k: v for k, v in envs.items() if k in allowed_set}
+
+        # 4) Select random API key when value is a comma-separated list
         for key, value in envs.items():
             envs[key] = self._select_random_api_key(key, value)
 
@@ -695,32 +772,22 @@ class SimpleTool(ABC):
         name: str,
         description: str,
         input_model: Type[SimpleInputModel],
-        run_fn: Callable[[SimpleInputModel], Awaitable[ResponseType]]
+        run_fn: Callable[[SimpleInputModel], Awaitable[ResponseType]],
+        *,
+        timeout: Optional[float] = None,
     ) -> 'SimpleTool':
         """
-        Create a SimpleTool instance without subclassing..f
+        Create an async SimpleTool instance without subclassing.
 
         Args:
             name: Name of the tool
             description: Description of the tool
             input_model: Input model class (must inherit from SimpleInputModel)
             run_fn: Async function that implements the tool's logic
+            timeout: Optional timeout in seconds
 
         Returns:
             SimpleTool instance
-
-        Example:
-            ```python
-            async def my_run(arguments: MyInputModel) -> List[TextContent]:
-                return [TextContent(text=f"You said: {arguments.text}")]
-
-            my_tool = SimpleTool.create(
-                name="my_tool",
-                description="A tool for testing",
-                input_model=MyInputModel,
-                run_fn=my_run
-            )
-            ```
         """
         # Create a new dynamic class
         tool_cls = type(
@@ -730,12 +797,12 @@ class SimpleTool(ABC):
                 "name": name,
                 "description": description,
                 "input_model": input_model,
-                "run": staticmethod(run_fn)
+                "run": staticmethod(validate_tool_output(run_fn))
             }
         )
 
         # Return an instance
-        return tool_cls()
+        return tool_cls(timeout=timeout)
 
 
 __all__ = [
