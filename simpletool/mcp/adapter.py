@@ -340,15 +340,21 @@ def _build_untyped_conditional_type(
     Applies numeric bounds only to JSON numbers (non-bool int/float), string bounds/pattern
     only to strings, array bounds/items only to lists, and object constraints only to dicts.
     """
-    min_items = prop_schema.get("minItems")
-    max_items = prop_schema.get("maxItems")
-    for schema_key, val in (("minItems", min_items), ("maxItems", max_items)):
-        if val is not None and not _is_non_negative_int(val):
-            raise MCPToolConversionError(
-                f"MCP tool '{metadata.name}' schema at '{path}' has invalid '{schema_key}': {val!r}",
-                server_name=metadata.server_name,
-                tool_name=metadata.name,
-            )
+    min_items: Optional[int] = None
+    max_items: Optional[int] = None
+    for schema_key in ("minItems", "maxItems"):
+        if schema_key in prop_schema:
+            val = prop_schema[schema_key]
+            if not _is_non_negative_int(val):
+                raise MCPToolConversionError(
+                    f"MCP tool '{metadata.name}' schema at '{path}' has invalid '{schema_key}': {val!r}",
+                    server_name=metadata.server_name,
+                    tool_name=metadata.name,
+                )
+            if schema_key == "minItems":
+                min_items = val
+            else:
+                max_items = val
 
     item_adapter: Optional[TypeAdapter[Any]] = None
     if "items" in prop_schema:
@@ -437,6 +443,7 @@ def _build_union_type(
             server_name=metadata.server_name,
             tool_name=metadata.name,
         )
+    seen_types: set[str] = set()
     member_types: List[Any] = []
     for t in json_types:
         if not isinstance(t, str):
@@ -445,6 +452,13 @@ def _build_union_type(
                 server_name=metadata.server_name,
                 tool_name=metadata.name,
             )
+        if t in seen_types:
+            raise MCPToolConversionError(
+                f"MCP tool '{metadata.name}' schema at '{path}' has duplicate type entry {t!r}",
+                server_name=metadata.server_name,
+                tool_name=metadata.name,
+            )
+        seen_types.add(t)
         local_kwargs: Dict[str, Any] = {}
         member = _build_single_type(t, prop_schema, local_kwargs, metadata=metadata, path=path)
         if t in ("integer", "number"):
@@ -548,7 +562,7 @@ def _parse_required_fields(
         )
     deduped: List[str] = []
     for entry in required_raw:
-        if not isinstance(entry, str) or not entry:
+        if not isinstance(entry, str):
             raise MCPToolConversionError(
                 f"MCP tool '{metadata.name}' schema at '{path}' has invalid 'required' entry {entry!r}",
                 server_name=metadata.server_name,
@@ -623,14 +637,6 @@ def _build_object_model(
     required_fields = set(required_tuple)
     missing_from_properties = tuple(req for req in required_tuple if req not in properties)
 
-    if missing_from_properties and additional_props is False:
-        raise MCPToolConversionError(
-            f"MCP tool '{metadata.name}' schema at '{path}' is contradictory: required properties "
-            f"{list(missing_from_properties)} are absent from 'properties' while additionalProperties is false",
-            server_name=metadata.server_name,
-            tool_name=metadata.name,
-        )
-
     field_definitions = _build_object_field_definitions(
         properties,
         required_fields,
@@ -702,50 +708,79 @@ def _is_valid_base64(value: Any) -> bool:
         return False
 
 
+def _extract_mcp_extra_metadata(item: Mapping[str, Any], handled_keys: frozenset[str]) -> Dict[str, Any]:
+    """Preserve non-primary MCP metadata (e.g. annotations, title, _meta) on Content extra fields."""
+    return {k: copy.deepcopy(v) for k, v in item.items() if k not in handled_keys and v is not None}
+
+
+def _convert_embedded_resource_item(item: Mapping[str, Any], res: Mapping[str, Any]) -> Content:
+    """Convert an MCP embedded resource block without dropping MIME, annotations, or invalid blobs."""
+    res_uri = res.get("uri")
+    res_mime = res.get("mime_type") or res.get("mimeType")
+    extra = _extract_mcp_extra_metadata(item, frozenset({"type", "resource"}))
+    if isinstance(res_uri, str):
+        extra.setdefault("mcp_resource_uri", res_uri)
+
+    if "blob" in res and res["blob"] is not None:
+        if _is_valid_base64(res["blob"]):
+            return FileContent(
+                file=res["blob"],
+                mime_type=res_mime if isinstance(res_mime, str) else None,
+                file_name=res_uri if isinstance(res_uri, str) else None,
+                **extra,
+            )
+        # Invalid base64 blob: preserve complete raw block instead of silently dropping blob data
+        return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
+
+    if isinstance(res.get("text"), str):
+        if isinstance(res_mime, str):
+            extra.setdefault("mime_type", res_mime)
+        return TextContent(text=res["text"], **extra)
+
+    if isinstance(res_uri, str):
+        return ResourceContent(
+            uri=res_uri,
+            name=res_uri,
+            mime_type=res_mime if isinstance(res_mime, str) else None,
+            **extra,
+        )
+
+    return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
+
+
 def _convert_single_raw_item(item: Mapping[str, Any]) -> Content:
     """Convert one normalized MCP content item into a SimpleTool Content model without dropping data."""
     item_type = item.get("type")
     mime_type = item.get("mime_type") or item.get("mimeType")
 
     if item_type == "text" and isinstance(item.get("text"), str):
-        return TextContent(text=item["text"])
+        extra = _extract_mcp_extra_metadata(item, frozenset({"type", "text"}))
+        return TextContent(text=item["text"], **extra)
 
     if item_type == "image":
         data = item.get("data")
         if _is_valid_base64(data):
-            return ImageContent(image=data, mime_type=mime_type if isinstance(mime_type, str) else None)
+            extra = _extract_mcp_extra_metadata(item, frozenset({"type", "data", "mime_type", "mimeType"}))
+            return ImageContent(image=data, mime_type=mime_type if isinstance(mime_type, str) else None, **extra)
         return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
 
     if item_type == "resource_link" and isinstance(item.get("uri"), str):
         uri = item["uri"]
         name = item.get("name") if isinstance(item.get("name"), str) and item.get("name") else uri
         desc = item.get("description") if isinstance(item.get("description"), str) else None
+        extra = _extract_mcp_extra_metadata(
+            item, frozenset({"type", "uri", "name", "description", "mime_type", "mimeType"})
+        )
         return ResourceContent(
             uri=uri,
             name=name,
             description=desc,
             mime_type=mime_type if isinstance(mime_type, str) else None,
+            **extra,
         )
 
     if item_type == "resource" and isinstance(item.get("resource"), Mapping):
-        res = item["resource"]
-        res_uri = res.get("uri")
-        res_mime = res.get("mime_type") or res.get("mimeType")
-        if _is_valid_base64(res.get("blob")):
-            return FileContent(
-                file=res["blob"],
-                mime_type=res_mime if isinstance(res_mime, str) else None,
-                file_name=res_uri if isinstance(res_uri, str) else None,
-            )
-        if isinstance(res.get("text"), str):
-            extra = {"mcp_resource_uri": res_uri} if isinstance(res_uri, str) else {}
-            return TextContent(text=res["text"], **extra)
-        if isinstance(res_uri, str):
-            return ResourceContent(
-                uri=res_uri,
-                name=res_uri,
-                mime_type=res_mime if isinstance(res_mime, str) else None,
-            )
+        return _convert_embedded_resource_item(item, item["resource"])
 
     return TextContent(text=json.dumps(dict(item), ensure_ascii=False), mcp_raw_content=copy.deepcopy(dict(item)))
 

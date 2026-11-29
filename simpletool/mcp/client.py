@@ -118,10 +118,14 @@ def _is_sdk_discover_fallback_error(exc: Exception) -> bool:
         data = getattr(exc, "data", None)
         if data is None and err_data is not None:
             data = getattr(err_data, "data", None)
-        if isinstance(data, Mapping) and "supported" in data:
-            supported = data["supported"]
-            if isinstance(supported, (list, tuple)) and not any(v in _LEGACY_HANDSHAKE_VERSIONS for v in supported):
-                return False
+        if not isinstance(data, Mapping) or "supported" not in data:
+            return False
+        supported = data["supported"]
+        if not isinstance(supported, (list, tuple)) or not supported:
+            return False
+        if not all(isinstance(v, str) for v in supported):
+            return False
+        return any(v in _LEGACY_HANDSHAKE_VERSIONS for v in supported)
     return True
 
 

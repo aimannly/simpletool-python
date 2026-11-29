@@ -174,18 +174,22 @@ async def test_a2_required_missing_from_properties_and_contradictory_schemas():
         assert isinstance(ok[0], TextContent)
         assert session.calls[-1] == ("a2_open", {"known": "v", "extra_token": "abc"})
 
-        # 2. Contradictory schema: required missing from properties + additionalProperties: false
-        contradictory = {
+        # 2. Unsatisfiable schema (valid JSON Schema, rejects all instances at runtime)
+        unsatisfiable = {
             "type": "object",
             "properties": {},
             "required": ["impossible"],
             "additionalProperties": False,
         }
-        with pytest.raises(MCPToolConversionError, match="contradictory"):
-            convert_mcp_tool(client, MCPToolMetadata(name="a2_bad", server_name="a2_srv", input_schema=contradictory))
+        unsat_tool = convert_mcp_tool(
+            client, MCPToolMetadata(name="a2_unsat", server_name="a2_srv", input_schema=unsatisfiable)
+        )
+        registry.register(unsat_tool)
+        assert isinstance((await executor.execute_async("a2_unsat", {}))[0], ErrorContent)
+        assert isinstance((await executor.execute_async("a2_unsat", {"impossible": "v"}))[0], ErrorContent)
 
-        # 3. Malformed required entries (non-string / empty string)
-        for bad_req in ([123], [""]):
+        # 3. Malformed required entries (non-string entries rejected)
+        for bad_req in ([123], [None]):
             bad_schema = {"type": "object", "properties": {}, "required": bad_req}
             with pytest.raises(MCPToolConversionError, match="required"):
                 convert_mcp_tool(client, MCPToolMetadata(name="a2_mal", server_name="a2_srv", input_schema=bad_schema))
